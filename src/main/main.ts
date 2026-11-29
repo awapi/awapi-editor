@@ -30,6 +30,7 @@ import {
   getGitCommitDetails,
   getGitDiff,
   getGitLog,
+  getGitSourceControl,
   runGitOperation,
   type GitCommandDeps,
 } from './gitCommands';
@@ -689,9 +690,16 @@ ipcMain.handle('git:getChanges', async (_, cwd: unknown, scopePath: unknown) =>
   getGitChanges(cwd, scopePath, gitCommandDeps),
 );
 ipcMain.handle('git:diff', async (_, cwd: unknown, filePath: unknown, options: unknown) => {
-  const opts = options && typeof options === 'object' ? (options as { revision?: unknown; oldPath?: unknown }) : {};
-  return getGitDiff(cwd, filePath, gitCommandDeps, { revision: opts.revision, oldPath: opts.oldPath });
+  const opts =
+    options && typeof options === 'object' ? (options as { revision?: unknown; oldPath?: unknown; staged?: unknown }) : {};
+  return getGitDiff(cwd, filePath, gitCommandDeps, { revision: opts.revision, oldPath: opts.oldPath, staged: opts.staged });
 });
+/**
+ * Source Control panel (renderer `window.electronAPI.getGitSourceControl`):
+ * staged / unstaged / conflicted changes of the repository containing `cwd`,
+ * with branch and ahead/behind counts.
+ */
+ipcMain.handle('git:sourceControl', async (_, cwd: unknown) => getGitSourceControl(cwd, gitCommandDeps));
 ipcMain.handle('git:log', async (_, cwd: unknown, targetPath: unknown, isDirectory: unknown, allBranches: unknown) =>
   getGitLog(cwd, targetPath, isDirectory, allBranches, gitCommandDeps),
 );

@@ -22,8 +22,10 @@ export interface GitDialogTarget {
   cwd?: string;
   /** Diff only: compare this commit with its first parent instead of HEAD with the working tree. */
   revision?: string;
-  /** Diff only: path before a rename, for the parent side of a commit diff. */
+  /** Diff only: path before a rename, for the parent (or HEAD) side of the diff. */
   oldPath?: string;
+  /** Diff only: compare HEAD with the index (staged changes) instead of the working tree. */
+  staged?: boolean;
 }
 
 /** Colors of the opener's theme, so the dialog window matches it (including custom themes). */
@@ -81,6 +83,7 @@ export function normalizeGitDialogRequest(raw: unknown): GitDialogRequest | null
       ...(typeof target.cwd === 'string' && target.cwd ? { cwd: target.cwd } : {}),
       ...(typeof target.revision === 'string' && /^[0-9a-f]{4,64}$/i.test(target.revision) ? { revision: target.revision } : {}),
       ...(typeof target.oldPath === 'string' && target.oldPath ? { oldPath: target.oldPath } : {}),
+      ...(target.staged === true ? { staged: true } : {}),
     },
     colors: Object.fromEntries(COLOR_KEYS.map(k => [k, colors[k] as string])) as unknown as GitDialogColors,
     isLightTheme: raw.isLightTheme === true,
@@ -107,6 +110,7 @@ export function getGitDialogTitle(request: Pick<GitDialogRequest, 'kind' | 'targ
   if (request.kind === 'diff' && request.target.revision) {
     return `${base}: ${request.target.path} @ ${request.target.revision.slice(0, 7)}`;
   }
+  if (request.kind === 'diff' && request.target.staged) return `${base}: ${request.target.path} (staged)`;
   return request.kind === 'diff' || request.kind === 'log' ? `${base}: ${request.target.path}` : base;
 }
 

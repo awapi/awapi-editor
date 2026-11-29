@@ -217,6 +217,8 @@ export type GitChangesResult =
 export type GitOperation =
   | { kind: 'pull' | 'fetch' | 'push'; cwd: string }
   | { kind: 'add' | 'unstage' | 'resolve'; cwd: string; paths: string[] }
+  /** Discards unstaged work-tree changes (restores the files from the index); staged changes are kept. */
+  | { kind: 'discard'; cwd: string; paths: string[] }
   | { kind: 'revert'; cwd: string; files: Array<{ path: string; status: GitFileStatus }> }
   | { kind: 'commit'; cwd: string; message: string; paths: string[]; amend: boolean; push: boolean }
   | { kind: 'switch'; cwd: string; branch: string; remote: boolean }
@@ -420,4 +422,186 @@ export function appendGitignoreLine(existing: string, pattern: string): string |
   const eol = existing.includes('\r\n') ? '\r\n' : '\n';
   const prefix = existing.length > 0 && !/\r?\n$/.test(existing) ? eol : '';
   return `${existing}${prefix}${pattern}${eol}`;
+}
+// ── Source Control panel (Explorer sidebar) ──────────────────────────────────
+
+/** Kind of one change in the Source Control panel; staged and unstaged sides are listed separately. */
+export type GitChangeKind = 'modified' | 'added' | 'deleted' | 'renamed' | 'copied' | 'typechange' | 'untracked' | 'conflicted';
+
+/** Single-letter badges shown next to each Source Control row (VS Code style). */
+export const GIT_CHANGE_BADGES: Record<GitChangeKind, string> = {
+  modified: 'M',
+  added: 'A',
+  deleted: 'D',
+  renamed: 'R',
+  copied: 'C',
+  typechange: 'T',
+  untracked: 'U',
+  conflicted: '!',
+};
+
+export const GIT_CHANGE_LABELS: Record<GitChangeKind, string> = {
+  modified: 'Modified',
+  added: 'Added',
+  deleted: 'Deleted',
+  renamed: 'Renamed',
+  copied: 'Copied',
+  typechange: 'Type changed',
+  untracked: 'Untracked',
+  conflicted: 'Conflicted',
+};
+
+/** One row of the Source Control panel. */
+export interface GitSourceControlEntry {
+  /** Repo-relative path with `/` separators (the new path for renames). */
+  path: string;
+  /** Repo-relative path before a rename/copy. */
+  oldPath?: string;
+  kind: GitChangeKind;
+}
+
+/** Branch line of `git status --branch` (`## main...origin/main [ahead 1, behind 2]`). */
+export interface GitBranchStatus {
+  /** Current branch, or null when HEAD is detached. */
+  branch: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  /** True before the first commit on the branch. */
+  noCommits: boolean;
+}
+
+export interface GitSourceControlStatus extends GitBranchStatus {
+  staged: GitSourceControlEntry[];
+  /** Work-tree changes not yet staged, plus untracked files. */
+  unstaged: GitSourceControlEntry[];
+  /** Unmerged paths (merge/rebase conflicts). */
+  conflicted: GitSourceControlEntry[];
+}
+
+/** File in the Source Control result, with its absolute path (`/` separators). */
+export interface GitSourceControlFile extends GitSourceControlEntry {
+  absPath: string;
+  /** Absolute path before a rename/copy. */
+  oldAbsPath?: string;
+}
+
+export type GitSourceControlResult =
+  | (Omit<GitSourceControlStatus, 'staged' | 'unstaged' | 'conflicted'> & {
+      ok: true;
+      repoRoot: string;
+      mergeInProgress: boolean;
+      staged: GitSourceControlFile[];
+      unstaged: GitSourceControlFile[];
+      conflicted: GitSourceControlFile[];
+    })
+  | { ok: false; reason: 'not-a-repo' | 'git-unavailable' | 'error'; error: string };
+
+const STAGED_KINDS: Record<string, GitChangeKind> = {
+  M: 'modified',
+  T: 'typechange',
+  A: 'added',
+  D: 'deleted',
+  R: 'renamed',
+  C: 'copied',
+};
+
+const UNSTAGED_KINDS: Record<string, GitChangeKind> = {
+  M: 'modified',
+  T: 'typechange',
+  D: 'deleted',
+  // `git add -N` (intent to add) shows as ` A`.
+  A: 'added',
+};
+
+/** Parses the `## ...` header record printed by `git status --branch`. */
+export function parseGitBranchHeader(header: string): GitBranchStatus {
+  const status: GitBranchStatus = { branch: null, upstream: null, ahead: 0, behind: 0, noCommits: false };
+  let rest = header.replace(/^##\s*/, '').trim();
+  const initial = /^(?:No commits yet on|Initial commit on)\s+(.+)$/.exec(rest);
+  if (initial) {
+    status.branch = initial[1].trim();
+    status.noCommits = true;
+    return status;
+  }
+  if (rest.startsWith('HEAD (no branch)')) return status;
+
+  const track = /\s+\[([^\]]*)\]$/.exec(rest);
+  if (track) {
+    rest = rest.slice(0, track.index);
+    const ahead = /ahead (\d+)/.exec(track[1]);
+    const behind = /behind (\d+)/.exec(track[1]);
+    if (ahead) status.ahead = Number(ahead[1]);
+    if (behind) status.behind = Number(behind[1]);
+  }
+  const sep = rest.indexOf('...');
+  if (sep >= 0) {
+    status.branch = rest.slice(0, sep) || null;
+    status.upstream = rest.slice(sep + 3) || null;
+  } else {
+    status.branch = rest || null;
+  }
+  return status;
+}
+
+/**
+ * Parses `git status --porcelain=v1 -z --branch` output into the staged,
+ * unstaged (incl. untracked), and conflicted groups of the Source Control
+ * panel. A file with both staged and unstaged changes appears in both groups.
+ */
+export function parseSourceControlStatus(output: string): GitSourceControlStatus {
+  const records = output.split('\0');
+  let branch: GitBranchStatus = { branch: null, upstream: null, ahead: 0, behind: 0, noCommits: false };
+  const staged: GitSourceControlEntry[] = [];
+  const unstaged: GitSourceControlEntry[] = [];
+  const conflicted: GitSourceControlEntry[] = [];
+
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    if (record.startsWith('## ')) {
+      branch = parseGitBranchHeader(record);
+      continue;
+    }
+    if (record.length < 4) continue;
+    const xy = record.slice(0, 2);
+    const path = record.slice(3);
+    let oldPath: string | undefined;
+    // Renames/copies are followed by an extra NUL-terminated "from" path.
+    if (xy[0] === 'R' || xy[0] === 'C') oldPath = records[++i] || undefined;
+    if (!path || path.endsWith('/') || xy === '!!') continue;
+
+    if (xy === '??') {
+      unstaged.push({ path, kind: 'untracked' });
+      continue;
+    }
+    if (CONFLICT_CODES.has(xy)) {
+      conflicted.push({ path, kind: 'conflicted' });
+      continue;
+    }
+    const stagedKind = STAGED_KINDS[xy[0]];
+    if (stagedKind) staged.push({ path, kind: stagedKind, ...(oldPath ? { oldPath } : {}) });
+    const unstagedKind = UNSTAGED_KINDS[xy[1]];
+    // Keep the pre-rename path so the diff can read the HEAD side.
+    if (unstagedKind) unstaged.push({ path, kind: unstagedKind, ...(oldPath ? { oldPath } : {}) });
+  }
+
+  const byPath = (a: GitSourceControlEntry, b: GitSourceControlEntry) => a.path.localeCompare(b.path);
+  return { ...branch, staged: staged.sort(byPath), unstaged: unstaged.sort(byPath), conflicted: conflicted.sort(byPath) };
+}
+
+/** Maps a Source Control row to the File Explorer status used by the Git dialogs. */
+export function toGitFileStatus(kind: GitChangeKind, staged: boolean): GitFileStatus {
+  switch (kind) {
+    case 'untracked':
+    case 'conflicted':
+    case 'deleted':
+      return kind;
+    case 'added':
+      return 'added';
+    case 'renamed':
+    case 'copied':
+      return staged ? 'renamed' : 'modified';
+    default:
+      return staged ? 'staged' : 'modified';
+  }
 }

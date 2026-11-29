@@ -650,6 +650,48 @@ describe('Editor Core Tests', () => {
     await waitFor(() => expect(screen.getAllByText('Untitled').length).toBe(tabsBefore + 1));
   });
 
+  describe('Source Control diff tabs', () => {
+    it('opens a Source Control row as a read-only diff tab in the main editor', async () => {
+      const api = (window as any).electronAPI;
+      api.loadSettings = vi.fn().mockResolvedValue({ explorerFolderPath: '/repo', explorerVisible: true });
+      api.readDirectory = vi.fn().mockResolvedValue({ ok: true, dirPath: '/repo', name: 'repo', entries: [] });
+      api.getGitStatus = vi.fn(async () => ({ ok: false, reason: 'not-a-repo' }));
+      api.watchGitRepo = vi.fn(async () => {});
+      api.onGitRepoChanged = vi.fn(() => () => {});
+      api.openGitDialog = vi.fn(async () => null);
+      api.getGitDiff = vi.fn(async () => ({ ok: true, original: 'old\n', modified: 'new\n', binary: false }));
+      api.getGitSourceControl = vi.fn(async () => ({
+        ok: true,
+        repoRoot: '/repo',
+        mergeInProgress: false,
+        branch: 'main',
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        noCommits: false,
+        staged: [],
+        unstaged: [{ path: 'README.md', kind: 'modified', absPath: '/repo/README.md' }],
+        conflicted: [],
+      }));
+      render(<ThemeProvider><App /></ThemeProvider>);
+
+      fireEvent.click(await screen.findByTestId('source-control-row-unstaged-README.md'));
+
+      expect((await screen.findAllByText('README.md (Working Tree)')).length).toBeGreaterThan(0);
+      expect(screen.getByTestId('git-diff-tab-container')).toBeTruthy();
+      await waitFor(() => expect(capturedDiffProps?.modified).toBe('new\n'));
+      expect(capturedDiffProps.options.readOnly).toBe(true);
+      expect(api.getGitDiff).toHaveBeenCalledWith('/repo', '/repo/README.md', undefined);
+      expect(api.openGitDialog).not.toHaveBeenCalled();
+
+      // Save on a diff tab is a no-op (no Save As dialog for the virtual tab).
+      api.saveFileDialog = vi.fn(async () => null);
+      const save = api.onSaveFile.mock.calls[0][0];
+      await act(async () => { await save(); });
+      expect(api.saveFileDialog).not.toHaveBeenCalled();
+    });
+  });
+
   describe('dirty flag / undo-to-clean behaviour', () => {
     const makeCleanSession = () => ({
       activeTabId: 'tab-1',

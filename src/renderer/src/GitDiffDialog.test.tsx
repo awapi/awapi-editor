@@ -52,4 +52,25 @@ describe('GitDiffDialog', () => {
     fireEvent.click(screen.getByTestId('git-diff-side-by-side'));
     expect(diffProps.at(-1)!.options.renderSideBySide).toBe(true);
   });
+
+  it('compares HEAD with the index for staged targets, using the pre-rename path', async () => {
+    render(
+      <GitDiffDialog
+        target={{ ...target, path: '/repo/b.ts', status: 'renamed', cwd: '/repo', staged: true, oldPath: '/repo/a.ts' }}
+        colors={defaultDark}
+        isLightTheme={false}
+        onClose={vi.fn()}
+      />,
+    );
+    await screen.findByTestId('mock-diff-editor');
+    expect((window as any).electronAPI.getGitDiff).toHaveBeenCalledWith('/repo', '/repo/b.ts', { staged: true, oldPath: '/repo/a.ts' });
+    expect(screen.getByText('Index (staged)')).toBeTruthy();
+  });
+
+  it('diffs the working tree without options for plain targets', async () => {
+    renderDialog();
+    await screen.findByTestId('mock-diff-editor');
+    expect((window as any).electronAPI.getGitDiff).toHaveBeenCalledWith('/repo', '/repo/a.ts', undefined);
+    expect(screen.getByText('Working tree')).toBeTruthy();
+  });
 });

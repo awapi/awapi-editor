@@ -6,6 +6,9 @@ import type {
   GitDiffResult,
   GitLogResult,
   GitOperation,
+  GitSourceControlEntry,
+  GitSourceControlFile,
+  GitSourceControlResult,
 } from '../shared/git';
 import {
   GIT_BRANCH_FORMAT,
@@ -17,6 +20,7 @@ import {
   parseGitLog,
   parseCommitFiles,
   parsePorcelainV1Z,
+  parseSourceControlStatus,
 } from '../shared/git';
 import { resolveRepo, type GitDeps, type GitRunResult } from './git';
 
@@ -154,6 +158,13 @@ export async function runGitOperation(op: GitOperation, deps: GitCommandDeps): P
       return result(await git(deps, repo, args));
     }
 
+    case 'discard': {
+      const specs = toPathspecs(repo.repoRoot, op.paths, deps);
+      if (!specs) return fail('Invalid paths.');
+      // Restores from the index, so staged changes survive; untracked files are never touched.
+      return result(await git(deps, repo, ['restore', '--worktree', '--', ...specs]));
+    }
+
     case 'revert': {
       if (!Array.isArray(op.files) || op.files.length === 0) return fail('No files selected.');
       const restore: string[] = [];
@@ -261,6 +272,45 @@ export async function getGitChanges(cwd: unknown, scopePath: unknown, deps: GitC
   };
 }
 
+/**
+ * Everything the Explorer's Source Control panel shows: staged, unstaged
+ * (incl. untracked, expanded to files), and conflicted changes of the whole
+ * repository, plus the branch and its ahead/behind counts.
+ */
+export async function getGitSourceControl(cwd: unknown, deps: GitCommandDeps): Promise<GitSourceControlResult> {
+  if (typeof cwd !== 'string' || !cwd.trim()) return { ok: false, reason: 'error', error: 'Invalid folder.' };
+  const repo = await resolveRepo(cwd, deps);
+  if ('error' in repo) {
+    return {
+      ok: false,
+      reason: repo.error,
+      error: repo.error === 'git-unavailable' ? 'Git is not installed or could not be started.' : 'Not a Git repository.',
+    };
+  }
+  const [status, merge] = await Promise.all([
+    git(deps, repo, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all']),
+    git(deps, repo, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']),
+  ]);
+  if (status.code !== 0) return { ok: false, reason: 'error', error: describeFailure(status) };
+  const root = repo.repoRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  const withAbs = (entries: GitSourceControlEntry[]): GitSourceControlFile[] =>
+    entries.map(e => ({ ...e, absPath: `${root}/${e.path}`, ...(e.oldPath ? { oldAbsPath: `${root}/${e.oldPath}` } : {}) }));
+  const parsed = parseSourceControlStatus(status.stdout);
+  return {
+    ok: true,
+    repoRoot: repo.repoRoot,
+    mergeInProgress: merge.code === 0,
+    branch: parsed.branch,
+    upstream: parsed.upstream,
+    ahead: parsed.ahead,
+    behind: parsed.behind,
+    noCommits: parsed.noCommits,
+    staged: withAbs(parsed.staged),
+    unstaged: withAbs(parsed.unstaged),
+    conflicted: withAbs(parsed.conflicted),
+  };
+}
+
 const REVISION_RE = /^[0-9a-f]{4,64}$/i;
 
 /** Reads `path` at `revision` (`git show rev:path`); empty when it does not exist there. */
@@ -270,15 +320,15 @@ async function readAtRevision(deps: GitDeps, repo: Repo, revision: string, spec:
 }
 
 /**
- * Contents of a file for the diff window: HEAD vs the working tree, or - with
- * `revision` - the commit's first parent vs the commit. `oldPath` is the
- * pre-rename path used for the parent side.
+ * Contents of a file for the diff window: HEAD vs the working tree, HEAD vs
+ * the index (`staged`), or - with `revision` - the commit's first parent vs
+ * the commit. `oldPath` is the pre-rename path used for the HEAD/parent side.
  */
 export async function getGitDiff(
   cwd: unknown,
   filePath: unknown,
   deps: GitCommandDeps,
-  options: { revision?: unknown; oldPath?: unknown } = {},
+  options: { revision?: unknown; oldPath?: unknown; staged?: unknown } = {},
 ): Promise<GitDiffResult> {
   const repo = await getRepo(cwd, deps);
   if ('error' in repo) return fail(repo.error);
@@ -297,9 +347,15 @@ export async function getGitDiff(
       readAtRevision(deps, repo, `${revision}^`, oldSpec),
       readAtRevision(deps, repo, revision, spec),
     ]);
+  } else if (options.staged === true) {
+    // `:path` is the index (stage 0); a staged deletion has no index entry and diffs against empty.
+    [original, modified] = await Promise.all([
+      readAtRevision(deps, repo, 'HEAD', oldSpec),
+      readAtRevision(deps, repo, '', spec),
+    ]);
   } else {
     // Files that are new since HEAD diff against an empty original.
-    original = await readAtRevision(deps, repo, 'HEAD', spec);
+    original = await readAtRevision(deps, repo, 'HEAD', oldSpec);
     modified = deps.readTextFile(filePath as string) ?? '';
   }
   const binary = original.includes('\0') || modified.includes('\0');

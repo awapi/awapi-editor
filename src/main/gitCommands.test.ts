@@ -5,6 +5,7 @@ import {
   getGitCommitDetails,
   getGitDiff,
   getGitLog,
+  getGitSourceControl,
   runGitOperation,
   toRepoPathspec,
   type GitCommandDeps,
@@ -239,5 +240,107 @@ describe('log / commit details / commit diffs', () => {
       binary: false,
     });
     expect(await getGitDiff('/repo', '/repo/new.ts', deps, { revision: '--output=x' })).toEqual({ ok: false, error: 'Invalid commit.' });
+  });
+});
+describe('Source Control panel', () => {
+  it('lists staged, unstaged and conflicted changes with branch info and absolute paths', async () => {
+    const { deps, calls } = makeDeps(args => {
+      if (args.includes('status')) {
+        return OK('## main...origin/main [ahead 1, behind 2]\0MM src/a.ts\0R  b.ts\0old/b.ts\0?? new.ts\0UU c.ts\0');
+      }
+      if (args.includes('MERGE_HEAD')) return OK('abc\n');
+      return FAIL('', 1);
+    });
+    expect(await getGitSourceControl('/repo/src', deps)).toEqual({
+      ok: true,
+      repoRoot: '/repo',
+      mergeInProgress: true,
+      branch: 'main',
+      upstream: 'origin/main',
+      ahead: 1,
+      behind: 2,
+      noCommits: false,
+      staged: [
+        { path: 'b.ts', kind: 'renamed', oldPath: 'old/b.ts', absPath: '/repo/b.ts', oldAbsPath: '/repo/old/b.ts' },
+        { path: 'src/a.ts', kind: 'modified', absPath: '/repo/src/a.ts' },
+      ],
+      unstaged: [
+        { path: 'new.ts', kind: 'untracked', absPath: '/repo/new.ts' },
+        { path: 'src/a.ts', kind: 'modified', absPath: '/repo/src/a.ts' },
+      ],
+      conflicted: [{ path: 'c.ts', kind: 'conflicted', absPath: '/repo/c.ts' }],
+    });
+    const statusCall = calls.find(a => a.includes('status'))!;
+    expect(statusCall).toEqual(expect.arrayContaining(['--porcelain=v1', '-z', '--branch', '--untracked-files=all']));
+    // Repository-wide: no pathspec narrows the listing.
+    expect(statusCall).not.toContain('--');
+  });
+
+  it('reports non-repositories, missing Git, and status failures distinctly', async () => {
+    const notRepo = makeDeps().deps;
+    notRepo.runGit = vi.fn(async () => FAIL('fatal: not a git repository', 128));
+    expect(await getGitSourceControl('/tmp', notRepo)).toEqual({ ok: false, reason: 'not-a-repo', error: 'Not a Git repository.' });
+
+    const noGit = makeDeps().deps;
+    noGit.runGit = vi.fn(async () => ({ code: null, stdout: '', stderr: '' }));
+    expect(await getGitSourceControl('/tmp', noGit)).toMatchObject({ ok: false, reason: 'git-unavailable' });
+
+    const { deps } = makeDeps(args => (args.includes('status') ? FAIL('index corrupt') : OK()));
+    expect(await getGitSourceControl('/repo', deps)).toEqual({ ok: false, reason: 'error', error: 'index corrupt' });
+    expect(await getGitSourceControl('', deps)).toMatchObject({ ok: false, reason: 'error' });
+  });
+
+  it('discards only work-tree changes and refuses paths outside the repository', async () => {
+    const { deps, calls } = makeDeps();
+    expect(await runGitOperation({ kind: 'discard', cwd: '/repo', paths: ['/repo/a.ts', '/repo/src'] }, deps)).toEqual({
+      ok: true,
+      output: '',
+    });
+    expect(calls.at(-1)).toEqual(['restore', '--worktree', '--', 'a.ts', 'src']);
+    expect(await runGitOperation({ kind: 'discard', cwd: '/repo', paths: ['/etc/hosts'] }, deps)).toEqual({
+      ok: false,
+      error: 'Invalid paths.',
+    });
+    expect(await runGitOperation({ kind: 'discard', cwd: '/repo', paths: [] }, deps)).toEqual({ ok: false, error: 'Invalid paths.' });
+  });
+
+  it('diffs HEAD against the index for staged changes', async () => {
+    const { deps } = makeDeps(
+      args => {
+        if (args[1] === 'HEAD:a.ts') return OK('head\n');
+        if (args[1] === ':a.ts') return OK('index\n');
+        if (args[1] === 'HEAD:old.ts') return OK('before rename\n');
+        if (args[1] === ':new.ts') return OK('after rename\n');
+        return FAIL('missing', 128);
+      },
+      { '/repo/a.ts': 'worktree\n' },
+    );
+    expect(await getGitDiff('/repo', '/repo/a.ts', deps, { staged: true })).toEqual({
+      ok: true,
+      original: 'head\n',
+      modified: 'index\n',
+      binary: false,
+    });
+    expect(await getGitDiff('/repo', '/repo/new.ts', deps, { staged: true, oldPath: '/repo/old.ts' })).toEqual({
+      ok: true,
+      original: 'before rename\n',
+      modified: 'after rename\n',
+      binary: false,
+    });
+    // A staged deletion has no index entry: its content diffs against empty.
+    expect(await getGitDiff('/repo', '/repo/gone.ts', deps, { staged: true })).toMatchObject({ original: '', modified: '' });
+  });
+
+  it('uses the pre-rename path for the HEAD side of a working-tree diff and shows deletions against empty', async () => {
+    const { deps } = makeDeps(args => {
+      if (args[1] === 'HEAD:old.ts') return OK('before\n');
+      if (args[1] === 'HEAD:deleted.ts') return OK('was here\n');
+      return FAIL('missing', 128);
+    }, { '/repo/new.ts': 'after\n' });
+    expect(await getGitDiff('/repo', '/repo/new.ts', deps, { oldPath: '/repo/old.ts' })).toMatchObject({
+      original: 'before\n',
+      modified: 'after\n',
+    });
+    expect(await getGitDiff('/repo', '/repo/deleted.ts', deps)).toMatchObject({ original: 'was here\n', modified: '' });
   });
 });

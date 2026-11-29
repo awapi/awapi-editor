@@ -8,6 +8,8 @@ import { useGitStatus } from './useGitStatus';
 import { getGitStatusForPath } from '../../shared/git';
 import { GitSubmenu } from './GitSubmenu';
 import { useGitActions } from './useGitActions';
+import { useSourceControl } from './useSourceControl';
+import { SourceControlPanel } from './SourceControlPanel';
 import type { GitMenuAction, GitTarget } from './gitMenu';
 import { isHtmlTab, isPreviewableTab } from './markdown';
 
@@ -51,6 +53,8 @@ interface FileExplorerProps {
   onItemDeleted?: (deletedPath: string, isDirectory: boolean) => void;
   /** Incremented after a file save or rename so expanded folders refresh immediately. */
   refreshToken?: number;
+  /** Opens a Source Control row's diff as a tab in the main editor (popup window when omitted). */
+  onOpenGitDiff?: (target: GitTarget) => void;
 }
 
 const DEFAULT_WIDTH = 240;
@@ -183,6 +187,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   onPinTab,
   onCloseTab,
   onOpenFileFromTree,
+  onOpenGitDiff,
   onOpenPreviewFromTree,
   onOpenInIntegratedTerminal,
   onPickFolder,
@@ -234,7 +239,13 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   const guideLineColor = currentTheme === 'light' ? 'rgba(0,0,0,0.1)' : 'rgba(255,255,255,0.08)';
   const activeRowBg = currentTheme === 'light' ? '#d6ebff' : '#37373d';
 
-  const { index: gitIndex, refresh: refreshGitStatus } = useGitStatus(rootFolderPath, isOpen);
+  const { index: gitIndex, refresh: refreshGitOverlays } = useGitStatus(rootFolderPath, isOpen);
+  const { result: sourceControl, refresh: refreshSourceControl } = useSourceControl(rootFolderPath, isOpen);
+  /** Refreshes both the tree overlays and the Source Control section (each debounced). */
+  const refreshGitStatus = useCallback(() => {
+    refreshGitOverlays();
+    refreshSourceControl();
+  }, [refreshGitOverlays, refreshSourceControl]);
 
   const loadDirectory = useCallback(async (dirPath: string, isRoot = false) => {
     const w = window as any;
@@ -1420,6 +1431,22 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
             </div>
           )}
         </div>
+
+        {/* Source Control Section (hidden outside a Git repository) */}
+        {rootFolderPath && (
+          <SourceControlPanel
+            result={sourceControl}
+            isLightTheme={currentTheme === 'light'}
+            activeRowBg={activeRowBg}
+            subtleTextColor={subtleTextColor}
+            headerStyle={sectionHeaderStyle}
+            onRefresh={refreshGitStatus}
+            onGitAction={(action, target) => void runGitAction(action, target)}
+            onOpenFile={filePath => onOpenFileFromTree(filePath)}
+            onOpenDiff={onOpenGitDiff}
+            onChanged={refreshGitStatus}
+          />
+        )}
 
         {/* Folder Tree Section */}
         {rootFolderPath ? (

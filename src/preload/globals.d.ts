@@ -16,6 +16,7 @@ import type {
   GitDiffResult,
   GitLogResult,
   GitOperation,
+  GitSourceControlResult,
   GitStatusResult,
 } from '../shared/git';
 import type { GitDialogRequest, GitDialogResult } from '../shared/gitDialog';
@@ -154,8 +155,13 @@ declare global {
       runGitOperation: (op: GitOperation) => Promise<GitCommandResult>;
       /** Changed files under `scopePath`, or the whole repository when omitted (Commit / Revert dialogs). */
       getGitChanges: (cwd: string, scopePath?: string) => Promise<GitChangesResult>;
-      /** HEAD vs working-tree contents of `filePath`, or parent vs commit when `options.revision` is set. */
-      getGitDiff: (cwd: string, filePath: string, options?: { revision?: string; oldPath?: string }) => Promise<GitDiffResult>;
+      /** HEAD vs working-tree contents of `filePath`, HEAD vs index with `options.staged`, or parent vs commit when `options.revision` is set. */
+      getGitDiff: (cwd: string, filePath: string, options?: { revision?: string; oldPath?: string; staged?: boolean }) => Promise<GitDiffResult>;
+      /**
+       * Source Control panel: staged, unstaged (incl. untracked) and conflicted changes of the
+       * repository containing `cwd`, plus branch, upstream and ahead/behind counts.
+       */
+      getGitSourceControl: (cwd: string) => Promise<GitSourceControlResult>;
       /** Recent commits touching `targetPath` (`allBranches` = `git log --all`). */
       getGitLog: (cwd: string, targetPath: string, isDirectory: boolean, allBranches?: boolean) => Promise<GitLogResult>;
       /** Message and changed files of commit `hash`. */

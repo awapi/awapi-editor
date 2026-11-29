@@ -10,6 +10,7 @@ import type {
   GitDiffResult,
   GitLogResult,
   GitOperation,
+  GitSourceControlResult,
   GitStatusResult,
 } from '../shared/git';
 import type { GitDialogRequest, GitDialogResult } from '../shared/gitDialog';
@@ -95,8 +96,11 @@ export const electronAPI = {
   runGitOperation: (op: GitOperation) => ipcRenderer.invoke('git:run', op) as Promise<GitCommandResult>,
   getGitChanges: (cwd: string, scopePath?: string) =>
     ipcRenderer.invoke('git:getChanges', cwd, scopePath) as Promise<GitChangesResult>,
-  getGitDiff: (cwd: string, filePath: string, options?: { revision?: string; oldPath?: string }) =>
+  getGitDiff: (cwd: string, filePath: string, options?: { revision?: string; oldPath?: string; staged?: boolean }) =>
     ipcRenderer.invoke('git:diff', cwd, filePath, options) as Promise<GitDiffResult>,
+  /** Source Control panel: staged/unstaged/conflicted changes + branch info (main: `git:sourceControl`). */
+  getGitSourceControl: (cwd: string) =>
+    ipcRenderer.invoke('git:sourceControl', cwd) as Promise<GitSourceControlResult>,
   getGitLog: (cwd: string, targetPath: string, isDirectory: boolean, allBranches?: boolean) =>
     ipcRenderer.invoke('git:log', cwd, targetPath, isDirectory, allBranches) as Promise<GitLogResult>,
   getGitCommitDetails: (cwd: string, hash: string) =>

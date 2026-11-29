@@ -799,6 +799,96 @@ describe('FileExplorer component', () => {
     await waitFor(() => expect(getGitStatus).toHaveBeenCalledTimes(1));
   });
 
+  it('shows the Source Control section for repositories and refreshes it after a save', async () => {
+    const getGitSourceControl = vi.fn(async () => ({
+      ok: true,
+      repoRoot: '/workspace/awapi-editor',
+      mergeInProgress: false,
+      branch: 'main',
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      noCommits: false,
+      staged: [],
+      unstaged: [{ path: 'README.md', kind: 'modified', absPath: '/workspace/awapi-editor/README.md' }],
+      conflicted: [],
+    }));
+    const openGitDialog = vi.fn(async (_request: unknown) => null);
+    Object.assign((window as any).electronAPI, {
+      getGitStatus: vi.fn(async () => ({ ok: false, reason: 'not-a-repo' })),
+      watchGitRepo: vi.fn(async () => {}),
+      onGitRepoChanged: vi.fn(() => () => {}),
+      getGitSourceControl,
+      openGitDialog,
+    });
+    const onOpenFileFromTree = vi.fn();
+    const props = {
+      isOpen: true,
+      rootFolderPath: '/workspace/awapi-editor',
+      tabs: [],
+      activeTabId: null,
+      onSelectTab: vi.fn(),
+      onCloseTab: vi.fn(),
+      onOpenFileFromTree,
+      onPickFolder: vi.fn(),
+      onCloseExplorer: vi.fn(),
+    };
+    const { rerender } = render(
+      <ThemeProvider>
+        <FileExplorer {...props} />
+      </ThemeProvider>,
+    );
+
+    expect((await screen.findByTestId('source-control-count')).textContent).toBe('1');
+    expect(getGitSourceControl).toHaveBeenCalledWith('/workspace/awapi-editor');
+
+    fireEvent.click(screen.getByTestId('source-control-row-unstaged-README.md'));
+    await waitFor(() => expect(openGitDialog).toHaveBeenCalledTimes(1));
+    expect(openGitDialog.mock.calls[0][0]).toMatchObject({
+      kind: 'diff',
+      target: { path: '/workspace/awapi-editor/README.md', cwd: '/workspace/awapi-editor', status: 'modified' },
+    });
+
+    fireEvent.click(screen.getByTestId('source-control-commit-btn'));
+    await waitFor(() => expect(openGitDialog).toHaveBeenCalledTimes(2));
+    expect(openGitDialog.mock.calls[1][0]).toMatchObject({ kind: 'commit', target: { isRoot: true } });
+
+    fireEvent.mouseEnter(screen.getByTestId('source-control-row-unstaged-README.md'));
+    fireEvent.click(screen.getByTestId('source-control-open-unstaged-README.md'));
+    expect(onOpenFileFromTree).toHaveBeenCalledWith('/workspace/awapi-editor/README.md');
+
+    getGitSourceControl.mockClear();
+    rerender(
+      <ThemeProvider>
+        <FileExplorer {...props} refreshToken={1} />
+      </ThemeProvider>,
+    );
+    await waitFor(() => expect(getGitSourceControl).toHaveBeenCalledTimes(1));
+  });
+
+  it('hides the Source Control section outside a Git repository', async () => {
+    const getGitSourceControl = vi.fn(async () => ({ ok: false, reason: 'not-a-repo', error: 'Not a Git repository.' }));
+    Object.assign((window as any).electronAPI, { getGitSourceControl });
+    render(
+      <ThemeProvider>
+        <FileExplorer
+          isOpen={true}
+          rootFolderPath="/workspace/awapi-editor"
+          tabs={[]}
+          activeTabId={null}
+          onSelectTab={vi.fn()}
+          onCloseTab={vi.fn()}
+          onOpenFileFromTree={vi.fn()}
+          onPickFolder={vi.fn()}
+          onCloseExplorer={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+    await screen.findByTestId('explorer-file-README.md');
+    await waitFor(() => expect(getGitSourceControl).toHaveBeenCalled());
+    expect(screen.queryByTestId('source-control-section')).toBeNull();
+  });
+
   it('shows a Git submenu on folders and the root, and runs Pull from it', async () => {
     const runGitOperation = vi.fn(async () => ({ ok: true, output: 'Already up to date.' }));
     Object.assign((window as any).electronAPI, {

@@ -10,6 +10,9 @@ import {
   parseGitDecorations,
   buildGitignorePattern,
   appendGitignoreLine,
+  parseGitBranchHeader,
+  parseSourceControlStatus,
+  toGitFileStatus,
   type GitStatusEntry,
 } from './git';
 
@@ -165,5 +168,86 @@ describe('git command helpers', () => {
     expect(appendGitignoreLine('', '/dist/')).toBe('/dist/\n');
     expect(appendGitignoreLine('node_modules/\r\n*.log', '/dist/')).toBe('node_modules/\r\n*.log\r\n/dist/\r\n');
     expect(appendGitignoreLine('/dist/\n', '/dist/')).toBeNull();
+  });
+});
+
+describe('parseGitBranchHeader', () => {
+  it('reads branch, upstream, and ahead/behind counts', () => {
+    expect(parseGitBranchHeader('## main...origin/main [ahead 2, behind 3]')).toEqual({
+      branch: 'main',
+      upstream: 'origin/main',
+      ahead: 2,
+      behind: 3,
+      noCommits: false,
+    });
+    expect(parseGitBranchHeader('## feature/x...origin/feature/x [behind 1]')).toMatchObject({ branch: 'feature/x', ahead: 0, behind: 1 });
+    expect(parseGitBranchHeader('## main...origin/main [gone]')).toMatchObject({ branch: 'main', upstream: 'origin/main', ahead: 0, behind: 0 });
+    expect(parseGitBranchHeader('## main')).toMatchObject({ branch: 'main', upstream: null });
+  });
+
+  it('handles detached HEAD and unborn branches', () => {
+    expect(parseGitBranchHeader('## HEAD (no branch)')).toMatchObject({ branch: null, upstream: null });
+    expect(parseGitBranchHeader('## No commits yet on main')).toMatchObject({ branch: 'main', noCommits: true });
+    expect(parseGitBranchHeader('## Initial commit on dev')).toMatchObject({ branch: 'dev', noCommits: true });
+  });
+});
+
+describe('parseSourceControlStatus', () => {
+  it('splits staged, unstaged, untracked, and conflicted entries', () => {
+    const out = [
+      '## main...origin/main [ahead 1]',
+      'M  staged.ts',
+      ' M unstaged.ts',
+      'MM both.ts',
+      'A  added.ts',
+      ' D gone.ts',
+      'D  removed.ts',
+      'R  new.ts',
+      'old.ts',
+      '?? notes.md',
+      'UU conflict.ts',
+      '!! ignored.log',
+      '',
+    ].join('\0');
+    const res = parseSourceControlStatus(out);
+    expect(res).toMatchObject({ branch: 'main', upstream: 'origin/main', ahead: 1, behind: 0 });
+    expect(res.staged).toEqual([
+      { path: 'added.ts', kind: 'added' },
+      { path: 'both.ts', kind: 'modified' },
+      { path: 'new.ts', kind: 'renamed', oldPath: 'old.ts' },
+      { path: 'removed.ts', kind: 'deleted' },
+      { path: 'staged.ts', kind: 'modified' },
+    ]);
+    expect(res.unstaged).toEqual([
+      { path: 'both.ts', kind: 'modified' },
+      { path: 'gone.ts', kind: 'deleted' },
+      { path: 'notes.md', kind: 'untracked' },
+      { path: 'unstaged.ts', kind: 'modified' },
+    ]);
+    expect(res.conflicted).toEqual([{ path: 'conflict.ts', kind: 'conflicted' }]);
+  });
+
+  it('keeps the old path on the unstaged side of a renamed-then-edited file', () => {
+    const res = parseSourceControlStatus('RM b.ts\0a.ts\0');
+    expect(res.staged).toEqual([{ path: 'b.ts', kind: 'renamed', oldPath: 'a.ts' }]);
+    expect(res.unstaged).toEqual([{ path: 'b.ts', kind: 'modified', oldPath: 'a.ts' }]);
+  });
+
+  it('returns empty groups for a clean tree and tolerates missing headers', () => {
+    expect(parseSourceControlStatus('## main\0')).toMatchObject({ branch: 'main', staged: [], unstaged: [], conflicted: [] });
+    expect(parseSourceControlStatus('')).toMatchObject({ branch: null, staged: [], unstaged: [] });
+  });
+});
+
+describe('toGitFileStatus', () => {
+  it('maps Source Control rows to Explorer statuses for the Git dialogs', () => {
+    expect(toGitFileStatus('modified', true)).toBe('staged');
+    expect(toGitFileStatus('modified', false)).toBe('modified');
+    expect(toGitFileStatus('renamed', true)).toBe('renamed');
+    expect(toGitFileStatus('renamed', false)).toBe('modified');
+    expect(toGitFileStatus('added', true)).toBe('added');
+    expect(toGitFileStatus('deleted', false)).toBe('deleted');
+    expect(toGitFileStatus('untracked', false)).toBe('untracked');
+    expect(toGitFileStatus('conflicted', false)).toBe('conflicted');
   });
 });

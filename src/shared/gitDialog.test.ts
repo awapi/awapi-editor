@@ -24,6 +24,11 @@ describe('normalizeGitDialogRequest', () => {
     expect(normalizeGitDialogRequest({ kind: 'diff', target: { ...target, cwd: '/repo' }, colors })?.target.cwd).toBe('/repo');
   });
 
+  it('keeps the staged flag only when it is exactly true', () => {
+    expect(normalizeGitDialogRequest({ kind: 'diff', target: { ...target, staged: true }, colors })?.target.staged).toBe(true);
+    expect(normalizeGitDialogRequest({ kind: 'diff', target: { ...target, staged: 'yes' }, colors })?.target).not.toHaveProperty('staged');
+  });
+
   it('rejects unknown kinds, missing paths, and incomplete colors', () => {
     expect(normalizeGitDialogRequest({ kind: 'rm -rf', target, colors })).toBeNull();
     expect(normalizeGitDialogRequest({ kind: 'log', target: { ...target, path: '' }, colors })).toBeNull();
@@ -45,6 +50,7 @@ describe('getGitDialogTitle / getGitDialogBounds', () => {
     expect(getGitDialogTitle({ kind: 'diff', target: { ...target, revision: 'abcdef1234567' } as never })).toBe(
       'Diff: /repo/a.ts @ abcdef1',
     );
+    expect(getGitDialogTitle({ kind: 'diff', target: { ...target, staged: true } as never })).toBe('Diff: /repo/a.ts (staged)');
   });
 
   it('centers fixed-size dialogs over the parent window', () => {

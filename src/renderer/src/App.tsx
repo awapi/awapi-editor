@@ -35,6 +35,9 @@ import { useTerminalSessions } from './useTerminalSessions';
 import { isNewTerminalShortcut, isToggleTerminalShortcut } from './terminalKeys';
 import FileExplorer, { getParentDirPath, normalizePathForCompare } from './FileExplorer';
 import MarkdownPreviewWindow from './MarkdownPreviewWindow';
+import GitDiffView from './GitDiffView';
+import { openGitDiffTab } from './gitDiffTabs';
+import type { GitTarget } from './gitMenu';
 import { clearPreviewScroll } from './usePreviewScrollRestore';
 
 /** True when this window was opened via "Pop out to new window" (single-file view). */
@@ -74,6 +77,8 @@ interface Tab {
   reloadToken?: number;
   /** True when opened via a single-click in the File Explorer (italic title; replaced by the next single-clicked file until pinned). */
   isPreview?: boolean;
+  /** When set, the tab is a read-only Git diff of this target (opened from Source Control), not a document. */
+  gitDiff?: GitTarget;
 }
 
 const App: React.FC = () => {
@@ -283,7 +288,10 @@ const App: React.FC = () => {
   }, []);
 
   // Auto-save session whenever tabs or active tab changes (disabled in popout windows)
-  useSessionPersistence(tabs, activeTabId, !isPopoutMode);
+  // Git diff tabs are transient views and are not restored on the next launch.
+  const persistedTabs = React.useMemo(() => tabs.filter(t => !t.gitDiff), [tabs]);
+  const persistedActiveTabId = persistedTabs.some(t => t.id === activeTabId) ? activeTabId : (persistedTabs[0]?.id ?? null);
+  useSessionPersistence(persistedTabs, persistedActiveTabId, !isPopoutMode);
 
   // Open files and their encodings, serialized so the watch-sync effect only
   // re-runs when a path or encoding actually changes (not on every keystroke).
@@ -347,6 +355,15 @@ const App: React.FC = () => {
     setTabs(prev =>
       prev.map(t => (t.id === tabId && t.isPreview ? { ...t, isPreview: false } : t)),
     );
+  }, []);
+
+  /** Opens (or focuses) a read-only Git diff tab for a Source Control row. */
+  const handleOpenGitDiff = React.useCallback((target: GitTarget) => {
+    const newId = `gitdiff-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+    const result = openGitDiffTab(tabsRef.current, target, newId);
+    tabsRef.current = result.tabs;
+    setTabs(result.tabs);
+    setActiveTabId(result.activeId);
   }, []);
 
   const handleOpenFileFromExplorer = React.useCallback(
@@ -655,7 +672,7 @@ const App: React.FC = () => {
         const active = activeTabIdRef.current;
         if (!active) return;
         const currentTab = tabsRef.current.find((t: Tab) => t.id === active);
-        if (!currentTab || isRasterImagePath(currentTab.filePath ?? currentTab.title)) return;
+        if (!currentTab || currentTab.gitDiff || isRasterImagePath(currentTab.filePath ?? currentTab.title)) return;
 
         try {
           const savedPath = await invokeSaveFileDialog(w, currentTab, currentTab.filePath);
@@ -676,7 +693,7 @@ const App: React.FC = () => {
         const active = activeTabIdRef.current;
         if (!active) return;
         const currentTab = tabsRef.current.find((t: Tab) => t.id === active);
-        if (!currentTab || isRasterImagePath(currentTab.filePath ?? currentTab.title)) return;
+        if (!currentTab || currentTab.gitDiff || isRasterImagePath(currentTab.filePath ?? currentTab.title)) return;
 
         try {
           const savedPath = await invokeSaveFileDialog(w, currentTab, null);
@@ -2014,6 +2031,7 @@ const App: React.FC = () => {
           onPinTab={pinTab}
           onCloseTab={closeTab}
           onOpenFileFromTree={handleOpenFileFromExplorer}
+          onOpenGitDiff={handleOpenGitDiff}
           onOpenPreviewFromTree={filePath => { void handleOpenPreviewFromExplorer(filePath); }}
           onOpenInIntegratedTerminal={dirPath => { void terminals.createSession(dirPath); }}
           onPickFolder={() => { void handlePickExplorerFolder(); }}
@@ -2306,7 +2324,7 @@ const App: React.FC = () => {
       )}
 
       {/* Split / Diff control strip */}
-      {!isPopoutMode && activeTab && viewMode !== 'single' && (
+      {!isPopoutMode && activeTab && !activeTab.gitDiff && viewMode !== 'single' && (
         <div
           data-testid="split-diff-toolbar"
           style={{
@@ -2435,7 +2453,22 @@ const App: React.FC = () => {
       {/* Editor Area */}
       <div style={{ flexGrow: 1, minWidth: 0, minHeight: 0, overflow: 'hidden', backgroundColor: activeTab ? surfaceBgFor(activeTab.themeOverride) : undefined }}>
         {activeTab ? (
-          !isPopoutMode && viewMode === 'split' && secondaryTab ? (
+          activeTab.gitDiff ? (
+            <div
+              data-testid="git-diff-tab-container"
+              style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%', padding: '6px 8px', boxSizing: 'border-box', backgroundColor: colors.background }}
+            >
+              <GitDiffView
+                key={activeTab.id}
+                target={activeTab.gitDiff}
+                colors={colors}
+                isLightTheme={currentTheme === 'light'}
+                reloadToken={explorerRefreshToken}
+                fontSize={14}
+                refreshOnFocus
+              />
+            </div>
+          ) : !isPopoutMode && viewMode === 'split' && secondaryTab ? (
             <div
               data-testid="split-view-container"
               style={{ display: 'flex', width: '100%', height: '100%' }}

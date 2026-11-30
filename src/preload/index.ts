@@ -14,6 +14,7 @@ import type {
   GitStatusResult,
 } from '../shared/git';
 import type { GitDialogRequest, GitDialogResult } from '../shared/gitDialog';
+import type { SidebarPanelId, SidebarPanelVisibility } from '../shared/sidebarPanels';
 
 /** Payload describing one editor tab rendered in a Markdown / HTML preview window. */
 interface MarkdownPreviewPayload {
@@ -195,6 +196,14 @@ export const electronAPI = {
   onGoToLine: (callback: () => void) => ipcRenderer.on('menu:goToLine', () => callback()),
   onToggleWhitespace: (callback: () => void) => ipcRenderer.on('menu:toggleWhitespace', () => callback()),
   onToggleExplorer: (callback: () => void) => ipcRenderer.on('menu:toggleExplorer', () => callback()),
+  /** View → Panels → <panel> clicked (main: `menu:toggleSidebarPanel`). */
+  onToggleSidebarPanel: (callback: (id: SidebarPanelId) => void) =>
+    ipcRenderer.on('menu:toggleSidebarPanel', (_: unknown, id: SidebarPanelId) => callback(id)),
+  /** View → Panels → Show All Panels clicked (main: `menu:showAllSidebarPanels`). */
+  onShowAllSidebarPanels: (callback: () => void) => ipcRenderer.on('menu:showAllSidebarPanels', () => callback()),
+  /** Reports the main window's panel visibility so main can update the View → Panels checkmarks. */
+  setSidebarPanelVisibility: (visibility: SidebarPanelVisibility) =>
+    ipcRenderer.invoke('view:setSidebarPanelVisibility', visibility) as Promise<void>,
   onToggleSplitView: (callback: () => void) => ipcRenderer.on('menu:toggleSplitView', () => callback()),
   onToggleTerminal: (callback: () => void) => ipcRenderer.on('menu:toggleTerminal', () => callback()),
   onNewTerminal: (callback: () => void) => ipcRenderer.on('menu:newTerminal', () => callback()),
@@ -304,6 +313,8 @@ export const electronAPI = {
     ipcRenderer.removeAllListeners('menu:goToLine');
     ipcRenderer.removeAllListeners('menu:toggleWhitespace');
     ipcRenderer.removeAllListeners('menu:toggleExplorer');
+    ipcRenderer.removeAllListeners('menu:toggleSidebarPanel');
+    ipcRenderer.removeAllListeners('menu:showAllSidebarPanels');
     ipcRenderer.removeAllListeners('menu:toggleSplitView');
     ipcRenderer.removeAllListeners('menu:toggleDiffView');
     ipcRenderer.removeAllListeners('window:alwaysOnTopChanged');

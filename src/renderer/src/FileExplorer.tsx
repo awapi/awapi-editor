@@ -25,15 +25,18 @@ import {
   getPanelBodyStyle,
   getPanelMode,
   getPanelSectionStyle,
+  getVisiblePanelStates,
   loadPanelHeights,
   savePanelHeights,
+  shouldFillLastPanel,
   type SidebarPanelHeights,
   type SidebarPanelId,
   type SidebarPanelLayout,
-  type SidebarPanelState,
+  type SidebarPanelVisibility,
   type SidebarSash,
   sidebarRowStyle,
 } from './sidebarPanels';
+import { DEFAULT_SIDEBAR_PANEL_VISIBILITY, SIDEBAR_PANEL_MENU_LABELS } from '../../shared/sidebarPanels';
 import type { GitMenuAction, GitTarget } from './gitMenu';
 import { isHtmlTab, isPreviewableTab } from './markdown';
 
@@ -79,6 +82,17 @@ interface FileExplorerProps {
   refreshToken?: number;
   /** Opens a Source Control row's diff as a tab in the main editor (popup window when omitted). */
   onOpenGitDiff?: (target: GitTarget) => void;
+  /**
+   * Which sidebar panels are shown (View → Panels). A hidden panel is not rendered
+   * at all and the remaining panels reflow to fill the space. Defaults to all visible.
+   */
+  panelVisibility?: SidebarPanelVisibility;
+  /**
+   * Hides a panel (right-click a panel header → "Hide <Panel>"). Goes through the same
+   * state as View → Panels, so it persists and the menu can show it again. When omitted,
+   * headers offer no "Hide" item.
+   */
+  onHidePanel?: (id: SidebarPanelId) => void;
 }
 
 const DEFAULT_WIDTH = 240;
@@ -101,6 +115,30 @@ const PANEL_LABELS: Readonly<Record<SidebarPanelId, string>> = {
   sourceControl: 'Source Control',
   folderTree: 'Folder',
 };
+
+/**
+ * State of the Explorer's (in-renderer) context menu.
+ * - `item`: a tree entry, the tree background or the root folder header (`entry` null);
+ *   shows the file operations, plus "Hide <Panel>" when opened from a panel header.
+ * - `panelHeader`: the header of a panel without file operations (Open Editors,
+ *   Favorites, Source Control); shows only "Hide <Panel>".
+ */
+export type ExplorerContextMenuState =
+  | {
+      kind: 'item';
+      entry: ExplorerEntry | null;
+      targetDirPath: string;
+      x: number;
+      y: number;
+      /** Set when opened from a panel header, so the menu offers to hide that panel. */
+      panelId?: SidebarPanelId;
+    }
+  | { kind: 'panelHeader'; panelId: SidebarPanelId; x: number; y: number };
+
+/** Label of the context-menu item that hides a sidebar panel, e.g. "Hide Open Editors". */
+export function getHidePanelLabel(id: SidebarPanelId): string {
+  return `Hide ${SIDEBAR_PANEL_MENU_LABELS[id]}`;
+}
 
 /** In-progress sash drag: the layout and every expanded panel's body height when it began. */
 interface SashDrag {
@@ -241,6 +279,8 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   onItemRenamed,
   onItemDeleted,
   refreshToken = 0,
+  panelVisibility = DEFAULT_SIDEBAR_PANEL_VISIBILITY,
+  onHidePanel,
 }) => {
   const { currentTheme, colors } = useTheme();
   const [width, setWidth] = useState<number>(DEFAULT_WIDTH);
@@ -256,12 +296,9 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
   const [entriesByDir, setEntriesByDir] = useState<Record<string, ExplorerEntry[]>>({});
   const [rootError, setRootError] = useState<string | null>(null);
-  const [contextMenu, setContextMenu] = useState<{
-    entry: ExplorerEntry | null;
-    targetDirPath: string;
-    x: number;
-    y: number;
-  } | null>(null);
+  const [contextMenu, setContextMenu] = useState<ExplorerContextMenuState | null>(null);
+  /** The open menu when it targets a file/folder (file operations apply), else null. */
+  const itemMenu = contextMenu?.kind === 'item' ? contextMenu : null;
   const [createTarget, setCreateTarget] = useState<{
     parentDirPath: string;
     kind: 'file' | 'folder';
@@ -285,7 +322,10 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   const activeRowBg = currentTheme === 'light' ? '#d6ebff' : '#37373d';
 
   const { index: gitIndex, refresh: refreshGitOverlays } = useGitStatus(rootFolderPath, isOpen);
-  const { result: sourceControl, refresh: refreshSourceControl } = useSourceControl(rootFolderPath, isOpen);
+  const { result: sourceControl, refresh: refreshSourceControl } = useSourceControl(
+    rootFolderPath,
+    isOpen && panelVisibility.sourceControl,
+  );
   /** Refreshes both the tree overlays and the Source Control section (each debounced). */
   const refreshGitStatus = useCallback(() => {
     refreshGitOverlays();
@@ -303,16 +343,27 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
     saveSourceControlExpanded(next);
   };
 
-  // Resizable section layout: collapsed sections show only their header; when a folder
-  // is open the last expanded section fills the remaining height.
-  const showSourceControl = !!rootFolderPath && isSourceControlVisible(sourceControl);
-  const panelStates: SidebarPanelState[] = [
-    { id: 'openEditors', expanded: openEditorsExpanded },
-    { id: 'favorites', expanded: favoritesExpanded },
-  ];
-  if (showSourceControl) panelStates.push({ id: 'sourceControl', expanded: sourceControlExpanded });
-  if (rootFolderPath) panelStates.push({ id: 'folderTree', expanded: rootSectionExpanded });
-  const panelLayout = computePanelLayout(panelStates, !!rootFolderPath);
+  // Resizable section layout: hidden sections (View → Panels) are not rendered at all,
+  // collapsed sections show only their header, and the last expanded section fills the
+  // remaining height unless the "No folder opened" placeholder sits below the panels.
+  const panelStates = getVisiblePanelStates({
+    visibility: panelVisibility,
+    expanded: {
+      openEditors: openEditorsExpanded,
+      favorites: favoritesExpanded,
+      sourceControl: sourceControlExpanded,
+      folderTree: rootSectionExpanded,
+    },
+    sourceControlAvailable: !!rootFolderPath && isSourceControlVisible(sourceControl),
+    hasFolder: !!rootFolderPath,
+  });
+  const isPanelRendered = (id: SidebarPanelId) => panelStates.some(state => state.id === id);
+  const showOpenEditors = isPanelRendered('openEditors');
+  const showFavorites = isPanelRendered('favorites');
+  const showSourceControl = isPanelRendered('sourceControl');
+  const showFolderTree = isPanelRendered('folderTree');
+  const showNoFolderPlaceholder = panelVisibility.folderTree && !rootFolderPath;
+  const panelLayout = computePanelLayout(panelStates, shouldFillLastPanel(panelVisibility.folderTree, !!rootFolderPath));
 
   const getModeOf = (id: SidebarPanelId) =>
     getPanelMode(id, panelLayout.expandedIds.includes(id), panelLayout.fillerId);
@@ -530,8 +581,8 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   };
 
   const handleNewFileFromContextMenu = () => {
-    if (!contextMenu) return;
-    const { targetDirPath } = contextMenu;
+    if (!itemMenu) return;
+    const { targetDirPath } = itemMenu;
     setContextMenu(null);
     setCreateTarget({ parentDirPath: targetDirPath, kind: 'file' });
     setCreateInput('');
@@ -539,8 +590,8 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   };
 
   const handleNewFolderFromContextMenu = () => {
-    if (!contextMenu) return;
-    const { targetDirPath } = contextMenu;
+    if (!itemMenu) return;
+    const { targetDirPath } = itemMenu;
     setContextMenu(null);
     setCreateTarget({ parentDirPath: targetDirPath, kind: 'folder' });
     setCreateInput('');
@@ -548,25 +599,39 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   };
 
   const handleOpenTerminalFromContextMenu = () => {
-    if (!contextMenu) return;
-    const { targetDirPath } = contextMenu;
+    if (!itemMenu) return;
+    const { targetDirPath } = itemMenu;
     setContextMenu(null);
     onOpenInIntegratedTerminal?.(targetDirPath);
   };
 
   /** Git target for the open context menu, or null outside a repository. */
   const getContextGitTarget = (): GitTarget | null => {
-    if (!contextMenu || !gitIndex) return null;
-    const { entry } = contextMenu;
+    if (!itemMenu || !gitIndex) return null;
+    const { entry } = itemMenu;
     if (entry) {
       const status = getGitStatusForPath(gitIndex, entry.path, entry.isDirectory);
       return status ? { path: entry.path, isDirectory: entry.isDirectory, isRoot: false, status } : null;
     }
     // The Explorer root may itself be the repository root, which has no own status entry.
     const rootStatus =
-      getGitStatusForPath(gitIndex, contextMenu.targetDirPath, true) ??
+      getGitStatusForPath(gitIndex, itemMenu.targetDirPath, true) ??
       (Array.from(gitIndex.files.values()).includes('conflicted') ? 'conflicted' : 'clean');
-    return { path: contextMenu.targetDirPath, isDirectory: true, isRoot: true, status: rootStatus };
+    return { path: itemMenu.targetDirPath, isDirectory: true, isRoot: true, status: rootStatus };
+  };
+
+  const handleHidePanelFromContextMenu = () => {
+    const panelId = contextMenu?.panelId;
+    setContextMenu(null);
+    if (panelId) onHidePanel?.(panelId);
+  };
+
+  /** Right-click on a header of a panel without file operations: offer "Hide <Panel>". */
+  const openPanelHeaderMenu = (panelId: SidebarPanelId) => (e: React.MouseEvent) => {
+    if (!onHidePanel) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({ kind: 'panelHeader', panelId, x: e.clientX, y: e.clientY });
   };
 
   const handleGitActionFromContextMenu = (action: GitMenuAction, target: GitTarget) => {
@@ -662,15 +727,15 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   };
 
   const handleOpenPreviewFromContextMenu = () => {
-    if (!contextMenu?.entry || contextMenu.entry.isDirectory) return;
-    const { entry } = contextMenu;
+    if (!itemMenu?.entry || itemMenu.entry.isDirectory) return;
+    const { entry } = itemMenu;
     setContextMenu(null);
     onOpenPreviewFromTree?.(entry.path);
   };
 
   const handleCopyPathFromContextMenu = (relative: boolean) => {
-    if (!contextMenu?.entry) return;
-    const { entry } = contextMenu;
+    if (!itemMenu?.entry) return;
+    const { entry } = itemMenu;
     setContextMenu(null);
     const text = relative ? getRelativePath(entry.path, rootFolderPath) : entry.path;
     const w = window as Window & { electronAPI?: { copyToClipboard?: (text: string) => Promise<void> } };
@@ -681,8 +746,8 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   };
 
   const handleOpenFolderFromContextMenu = () => {
-    if (!contextMenu?.entry) return;
-    const { entry } = contextMenu;
+    if (!itemMenu?.entry) return;
+    const { entry } = itemMenu;
     setContextMenu(null);
     if (entry.isDirectory) {
       onChangeRootFolder?.(entry.path);
@@ -704,8 +769,8 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   );
 
   const handleToggleFavoriteFromContextMenu = () => {
-    if (!contextMenu) return;
-    const { targetDirPath } = contextMenu;
+    if (!itemMenu) return;
+    const { targetDirPath } = itemMenu;
     setContextMenu(null);
     if (targetDirPath) {
       onToggleFavoriteFolder?.(targetDirPath);
@@ -720,8 +785,8 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   };
 
   const handleStartRenameFromContextMenu = () => {
-    if (!contextMenu?.entry) return;
-    startRename(contextMenu.entry);
+    if (!itemMenu?.entry) return;
+    startRename(itemMenu.entry);
   };
 
   const closeRenameModal = () => {
@@ -803,8 +868,8 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   };
 
   const handleStartDeleteFromContextMenu = () => {
-    if (!contextMenu?.entry) return;
-    startDelete(contextMenu.entry);
+    if (!itemMenu?.entry) return;
+    startDelete(itemMenu.entry);
   };
 
   const closeDeleteModal = () => {
@@ -920,7 +985,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                 e.preventDefault();
                 e.stopPropagation();
                 e.currentTarget.focus();
-                setContextMenu({ entry, targetDirPath: entry.path, x: e.clientX, y: e.clientY });
+                setContextMenu({ kind: 'item', entry, targetDirPath: entry.path, x: e.clientX, y: e.clientY });
               }}
               onMouseEnter={e => {
                 (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
@@ -1020,6 +1085,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
             e.stopPropagation();
             e.currentTarget.focus();
             setContextMenu({
+              kind: 'item',
               entry,
               targetDirPath: getParentDirPath(entry.path),
               x: e.clientX,
@@ -1216,294 +1282,304 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
       {/* Body: stacked collapsible sections, each scrolling inside its own height. Sashes between
           expanded sections resize them; with a folder open the last expanded section fills the rest. */}
       <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-        {/* Open Editors Section */}
-        <div data-testid="explorer-open-editors-section" style={panelSectionStyle('openEditors')}>
-          <div
-            data-testid="explorer-open-editors-header"
-            onClick={() => setOpenEditorsExpanded(prev => !prev)}
-            style={{ ...sectionHeaderStyle, flexShrink: 0 }}
-          >
-            {openEditorsExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-            <span style={{ flexGrow: 1 }}>Open Editors</span>
-            <span
-              data-testid="explorer-open-editors-count"
-              style={{
-                fontSize: '10px',
-                padding: '0 5px',
-                borderRadius: '8px',
-                backgroundColor: colors.tabHover,
-                opacity: 0.85,
-              }}
-            >
-              {tabs.length}
-            </span>
-          </div>
-
-          {openEditorsExpanded && (
-            <div
-              ref={panelBodyRef('openEditors')}
-              data-testid="explorer-open-editors-list"
-              style={{
-                padding: '2px 0 4px',
-                ...panelBodyStyle('openEditors'),
-              }}
-            >
-              {tabs.map(tab => {
-                const isActive = tab.id === activeTabId;
-                const subpath = formatOpenEditorSubpath(tab.filePath, rootFolderPath);
-                return (
-                  <div
-                    key={tab.id}
-                    data-testid={`explorer-open-editor-${tab.id}`}
-                    title={tab.filePath ?? tab.title}
-                    onClick={() => onSelectTab(tab.id)}
-                    onDoubleClick={() => onPinTab?.(tab.id)}
-                    onMouseEnter={e => {
-                      if (!isActive) {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-                      }
-                    }}
-                    onMouseLeave={e => {
-                      if (!isActive) {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
-                      }
-                    }}
-                    style={{
-                      ...sidebarRowStyle,
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '6px',
-                      padding: '0 8px 0 10px',
-                      cursor: 'pointer',
-                      fontSize: '13px',
-                      backgroundColor: isActive ? activeRowBg : 'transparent',
-                      color: tab.isDirty ? dirtyColor : colors.foreground,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      data-testid={`explorer-close-editor-${tab.id}`}
-                      aria-label={`Close ${tab.title}`}
-                      title="Close Tab"
-                      onClick={e => onCloseTab(e, tab.id)}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        padding: 0,
-                        width: '16px',
-                        height: '16px',
-                        border: 'none',
-                        background: 'transparent',
-                        color: colors.foreground,
-                        opacity: 0.65,
-                        cursor: 'pointer',
-                        flexShrink: 0,
-                      }}
-                    >
-                      <X size={13} />
-                    </button>
-                    <FileIcon filename={tab.filePath ?? tab.title} size={15} />
-                    <span
-                      data-testid={`explorer-open-editor-title-${tab.id}`}
-                      style={{
-                        fontStyle: tab.isPreview ? 'italic' : 'normal',
-                        whiteSpace: 'nowrap',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        flexShrink: 0,
-                        maxWidth: subpath ? '55%' : '100%',
-                      }}
-                    >
-                      {tab.title}
-                    </span>
-                    {subpath && (
-                      <span
-                        data-testid={`explorer-open-editor-subpath-${tab.id}`}
-                        style={{
-                          fontSize: '11px',
-                          color: subtleTextColor,
-                          whiteSpace: 'nowrap',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          flexGrow: 1,
-                        }}
-                      >
-                        {subpath}
-                      </span>
-                    )}
-                    {tab.isDirty && (
-                      <span
-                        data-testid={`explorer-open-editor-dirty-${tab.id}`}
-                        style={{
-                          marginLeft: 'auto',
-                          color: dirtyColor,
-                          fontSize: '13px',
-                          lineHeight: 1,
-                          flexShrink: 0,
-                        }}
-                      >
-                        ●
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {renderSashBelow('openEditors')}
-
-        {/* Favorites Section */}
-        <div data-testid="explorer-favorites-section" style={panelSectionStyle('favorites')}>
-          <div
-            data-testid="explorer-favorites-header"
-            onClick={() => setFavoritesExpanded(prev => !prev)}
-            style={{
-              ...sectionHeaderStyle,
-              flexShrink: 0,
-              borderTop: openEditorsExpanded ? 'none' : `1px solid ${colors.tabHover}`,
-            }}
-          >
-            {favoritesExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-            <span style={{ flexGrow: 1 }}>Favorites</span>
-            <span
-              data-testid="explorer-favorites-count"
-              style={{
-                fontSize: '10px',
-                padding: '0 5px',
-                borderRadius: '8px',
-                backgroundColor: colors.tabHover,
-                opacity: 0.85,
-              }}
-            >
-              {favoriteFolders.length}
-            </span>
-          </div>
-
-          {favoritesExpanded && (
-            <div
-              ref={panelBodyRef('favorites')}
-              data-testid="explorer-favorites-list"
-              style={{
-                padding: '2px 0 4px',
-                borderBottom: `1px solid ${colors.tabHover}`,
-                ...panelBodyStyle('favorites'),
-              }}
-            >
-              {sortedFavoriteFolders.length === 0 ? (
-                <div
-                  data-testid="explorer-favorites-empty"
+        {showOpenEditors && (
+          <>
+            {/* Open Editors Section */}
+            <div data-testid="explorer-open-editors-section" style={panelSectionStyle('openEditors')}>
+              <div
+                data-testid="explorer-open-editors-header"
+                onClick={() => setOpenEditorsExpanded(prev => !prev)}
+                onContextMenu={openPanelHeaderMenu('openEditors')}
+                style={{ ...sectionHeaderStyle, flexShrink: 0 }}
+              >
+                {openEditorsExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                <span style={{ flexGrow: 1 }}>Open Editors</span>
+                <span
+                  data-testid="explorer-open-editors-count"
                   style={{
-                    padding: '6px 12px',
-                    fontSize: '12px',
-                    color: subtleTextColor,
+                    fontSize: '10px',
+                    padding: '0 5px',
+                    borderRadius: '8px',
+                    backgroundColor: colors.tabHover,
+                    opacity: 0.85,
                   }}
                 >
-                  No favorite folders yet.
-                </div>
-              ) : (
-                sortedFavoriteFolders.map(favPath => {
-                  const normFav = normalizePathForCompare(favPath);
-                  const isCurrentRoot =
-                    !!rootFolderPath && normalizePathForCompare(rootFolderPath) === normFav;
-                  const favName = getPathBasename(favPath);
-                  const parentHint = getParentDirPath(favPath);
-                  const showParentHint =
-                    parentHint && normalizePathForCompare(parentHint) !== normFav;
-                  return (
-                    <div
-                      key={favPath}
-                      data-testid={`explorer-favorite-item-${favName}`}
-                      data-path={favPath}
-                      title={favPath}
-                      onClick={() => onChangeRootFolder?.(favPath)}
-                      onMouseEnter={e => {
-                        if (!isCurrentRoot) {
-                          (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-                        }
-                      }}
-                      onMouseLeave={e => {
-                        if (!isCurrentRoot) {
-                          (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
-                        }
-                      }}
-                      style={{
-                        ...sidebarRowStyle,
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        padding: '0 8px 0 10px',
-                        cursor: 'pointer',
-                        fontSize: '13px',
-                        backgroundColor: isCurrentRoot ? activeRowBg : 'transparent',
-                        color: colors.foreground,
-                      }}
-                    >
-                      <button
-                        type="button"
-                        data-testid={`explorer-remove-favorite-${favName}`}
-                        aria-label={`Remove ${favName} from Favorites`}
-                        title="Remove from Favorites"
-                        onClick={e => {
-                          e.stopPropagation();
-                          onToggleFavoriteFolder?.(favPath);
+                  {tabs.length}
+                </span>
+              </div>
+
+              {openEditorsExpanded && (
+                <div
+                  ref={panelBodyRef('openEditors')}
+                  data-testid="explorer-open-editors-list"
+                  style={{
+                    padding: '2px 0 4px',
+                    ...panelBodyStyle('openEditors'),
+                  }}
+                >
+                  {tabs.map(tab => {
+                    const isActive = tab.id === activeTabId;
+                    const subpath = formatOpenEditorSubpath(tab.filePath, rootFolderPath);
+                    return (
+                      <div
+                        key={tab.id}
+                        data-testid={`explorer-open-editor-${tab.id}`}
+                        title={tab.filePath ?? tab.title}
+                        onClick={() => onSelectTab(tab.id)}
+                        onDoubleClick={() => onPinTab?.(tab.id)}
+                        onMouseEnter={e => {
+                          if (!isActive) {
+                            (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
+                          }
+                        }}
+                        onMouseLeave={e => {
+                          if (!isActive) {
+                            (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
+                          }
                         }}
                         style={{
-                          display: 'inline-flex',
+                          ...sidebarRowStyle,
+                          display: 'flex',
                           alignItems: 'center',
-                          justifyContent: 'center',
-                          padding: 0,
-                          width: '16px',
-                          height: '16px',
-                          border: 'none',
-                          background: 'transparent',
-                          color: colors.foreground,
-                          opacity: 0.65,
+                          gap: '6px',
+                          padding: '0 8px 0 10px',
                           cursor: 'pointer',
-                          flexShrink: 0,
+                          fontSize: '13px',
+                          backgroundColor: isActive ? activeRowBg : 'transparent',
+                          color: tab.isDirty ? dirtyColor : colors.foreground,
                         }}
                       >
-                        <X size={13} />
-                      </button>
-                      <FolderIcon name={favName} isOpen={isCurrentRoot} size={15} />
-                      <span
-                        data-testid={`explorer-favorite-title-${favName}`}
-                        style={{
-                          whiteSpace: 'nowrap',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          flexShrink: 0,
-                          maxWidth: showParentHint ? '55%' : '100%',
-                        }}
-                      >
-                        {favName}
-                      </span>
-                      {showParentHint && (
-                        <span
-                          data-testid={`explorer-favorite-subpath-${favName}`}
+                        <button
+                          type="button"
+                          data-testid={`explorer-close-editor-${tab.id}`}
+                          aria-label={`Close ${tab.title}`}
+                          title="Close Tab"
+                          onClick={e => onCloseTab(e, tab.id)}
                           style={{
-                            fontSize: '11px',
-                            color: subtleTextColor,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            padding: 0,
+                            width: '16px',
+                            height: '16px',
+                            border: 'none',
+                            background: 'transparent',
+                            color: colors.foreground,
+                            opacity: 0.65,
+                            cursor: 'pointer',
+                            flexShrink: 0,
+                          }}
+                        >
+                          <X size={13} />
+                        </button>
+                        <FileIcon filename={tab.filePath ?? tab.title} size={15} />
+                        <span
+                          data-testid={`explorer-open-editor-title-${tab.id}`}
+                          style={{
+                            fontStyle: tab.isPreview ? 'italic' : 'normal',
                             whiteSpace: 'nowrap',
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
-                            flexGrow: 1,
+                            flexShrink: 0,
+                            maxWidth: subpath ? '55%' : '100%',
                           }}
                         >
-                          {parentHint}
+                          {tab.title}
                         </span>
-                      )}
-                    </div>
-                  );
-                })
+                        {subpath && (
+                          <span
+                            data-testid={`explorer-open-editor-subpath-${tab.id}`}
+                            style={{
+                              fontSize: '11px',
+                              color: subtleTextColor,
+                              whiteSpace: 'nowrap',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              flexGrow: 1,
+                            }}
+                          >
+                            {subpath}
+                          </span>
+                        )}
+                        {tab.isDirty && (
+                          <span
+                            data-testid={`explorer-open-editor-dirty-${tab.id}`}
+                            style={{
+                              marginLeft: 'auto',
+                              color: dirtyColor,
+                              fontSize: '13px',
+                              lineHeight: 1,
+                              flexShrink: 0,
+                            }}
+                          >
+                            ●
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
-          )}
-        </div>
 
-        {renderSashBelow('favorites')}
+            {renderSashBelow('openEditors')}
+          </>
+        )}
+
+        {showFavorites && (
+          <>
+            {/* Favorites Section */}
+            <div data-testid="explorer-favorites-section" style={panelSectionStyle('favorites')}>
+              <div
+                data-testid="explorer-favorites-header"
+                onClick={() => setFavoritesExpanded(prev => !prev)}
+                onContextMenu={openPanelHeaderMenu('favorites')}
+                style={{
+                  ...sectionHeaderStyle,
+                  flexShrink: 0,
+                  borderTop: !showOpenEditors || openEditorsExpanded ? 'none' : `1px solid ${colors.tabHover}`,
+                }}
+              >
+                {favoritesExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                <span style={{ flexGrow: 1 }}>Favorites</span>
+                <span
+                  data-testid="explorer-favorites-count"
+                  style={{
+                    fontSize: '10px',
+                    padding: '0 5px',
+                    borderRadius: '8px',
+                    backgroundColor: colors.tabHover,
+                    opacity: 0.85,
+                  }}
+                >
+                  {favoriteFolders.length}
+                </span>
+              </div>
+
+              {favoritesExpanded && (
+                <div
+                  ref={panelBodyRef('favorites')}
+                  data-testid="explorer-favorites-list"
+                  style={{
+                    padding: '2px 0 4px',
+                    borderBottom: `1px solid ${colors.tabHover}`,
+                    ...panelBodyStyle('favorites'),
+                  }}
+                >
+                  {sortedFavoriteFolders.length === 0 ? (
+                    <div
+                      data-testid="explorer-favorites-empty"
+                      style={{
+                        padding: '6px 12px',
+                        fontSize: '12px',
+                        color: subtleTextColor,
+                      }}
+                    >
+                      No favorite folders yet.
+                    </div>
+                  ) : (
+                    sortedFavoriteFolders.map(favPath => {
+                      const normFav = normalizePathForCompare(favPath);
+                      const isCurrentRoot =
+                        !!rootFolderPath && normalizePathForCompare(rootFolderPath) === normFav;
+                      const favName = getPathBasename(favPath);
+                      const parentHint = getParentDirPath(favPath);
+                      const showParentHint =
+                        parentHint && normalizePathForCompare(parentHint) !== normFav;
+                      return (
+                        <div
+                          key={favPath}
+                          data-testid={`explorer-favorite-item-${favName}`}
+                          data-path={favPath}
+                          title={favPath}
+                          onClick={() => onChangeRootFolder?.(favPath)}
+                          onMouseEnter={e => {
+                            if (!isCurrentRoot) {
+                              (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
+                            }
+                          }}
+                          onMouseLeave={e => {
+                            if (!isCurrentRoot) {
+                              (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
+                            }
+                          }}
+                          style={{
+                            ...sidebarRowStyle,
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                            padding: '0 8px 0 10px',
+                            cursor: 'pointer',
+                            fontSize: '13px',
+                            backgroundColor: isCurrentRoot ? activeRowBg : 'transparent',
+                            color: colors.foreground,
+                          }}
+                        >
+                          <button
+                            type="button"
+                            data-testid={`explorer-remove-favorite-${favName}`}
+                            aria-label={`Remove ${favName} from Favorites`}
+                            title="Remove from Favorites"
+                            onClick={e => {
+                              e.stopPropagation();
+                              onToggleFavoriteFolder?.(favPath);
+                            }}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              padding: 0,
+                              width: '16px',
+                              height: '16px',
+                              border: 'none',
+                              background: 'transparent',
+                              color: colors.foreground,
+                              opacity: 0.65,
+                              cursor: 'pointer',
+                              flexShrink: 0,
+                            }}
+                          >
+                            <X size={13} />
+                          </button>
+                          <FolderIcon name={favName} isOpen={isCurrentRoot} size={15} />
+                          <span
+                            data-testid={`explorer-favorite-title-${favName}`}
+                            style={{
+                              whiteSpace: 'nowrap',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              flexShrink: 0,
+                              maxWidth: showParentHint ? '55%' : '100%',
+                            }}
+                          >
+                            {favName}
+                          </span>
+                          {showParentHint && (
+                            <span
+                              data-testid={`explorer-favorite-subpath-${favName}`}
+                              style={{
+                                fontSize: '11px',
+                                color: subtleTextColor,
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                flexGrow: 1,
+                              }}
+                            >
+                              {parentHint}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+
+            {renderSashBelow('favorites')}
+          </>
+        )}
 
         {/* Source Control Section (hidden outside a Git repository) */}
         {showSourceControl && (
@@ -1511,6 +1587,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
             result={sourceControl}
             expanded={sourceControlExpanded}
             onToggleExpanded={toggleSourceControlExpanded}
+            onHeaderContextMenu={openPanelHeaderMenu('sourceControl')}
             sectionStyle={panelSectionStyle('sourceControl')}
             bodyStyle={panelBodyStyle('sourceControl')}
             bodyRef={panelBodyRef('sourceControl')}
@@ -1527,8 +1604,8 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
         )}
         {showSourceControl && renderSashBelow('sourceControl')}
 
-        {/* Folder Tree Section */}
-        {rootFolderPath ? (
+        {/* Folder Tree Section (or the "No folder opened" placeholder while it is visible) */}
+        {showFolderTree && rootFolderPath ? (
           <div data-testid="explorer-folder-section" style={panelSectionStyle('folderTree')}>
             <div
               data-testid="explorer-root-folder-header"
@@ -1538,10 +1615,12 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                 e.preventDefault();
                 e.stopPropagation();
                 setContextMenu({
+                  kind: 'item',
                   entry: null,
                   targetDirPath: rootFolderPath,
                   x: e.clientX,
                   y: e.clientY,
+                  panelId: 'folderTree',
                 });
               }}
               style={{
@@ -1607,6 +1686,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                   e.preventDefault();
                   e.stopPropagation();
                   setContextMenu({
+                    kind: 'item',
                     entry: null,
                     targetDirPath: rootFolderPath,
                     x: e.clientX,
@@ -1631,7 +1711,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
               </div>
             )}
           </div>
-        ) : (
+        ) : showNoFolderPlaceholder ? (
           <div
             data-testid="explorer-no-folder"
             style={{
@@ -1666,6 +1746,16 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
             <div style={{ fontSize: '11px', opacity: 0.65 }}>
               Tip: Right-click any open tab and select &ldquo;Open Folder in File Explorer&rdquo; to browse its folder.
             </div>
+          </div>
+        ) : null}
+
+        {/* Every visible panel is unavailable here (e.g. only Source Control is shown, outside a Git repo). */}
+        {panelStates.length === 0 && !showNoFolderPlaceholder && (
+          <div
+            data-testid="explorer-no-panels"
+            style={{ padding: '16px 14px', fontSize: '12px', lineHeight: 1.5, opacity: 0.7 }}
+          >
+            No panels to show. Use View &rsaquo; Panels to show more.
           </div>
         )}
       </div>
@@ -1713,128 +1803,17 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                   padding: '4px 0',
                 }}
               >
-                {onOpenPreviewFromTree &&
-                  contextMenu.entry &&
-                  !contextMenu.entry.isDirectory &&
-                  isPreviewableTab(contextMenu.entry.name) && (
-                    <>
-                      <div
-                        role="menuitem"
-                        data-testid="explorer-context-open-preview"
-                        onClick={handleOpenPreviewFromContextMenu}
-                        onMouseEnter={e => {
-                          (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-                        }}
-                        onMouseLeave={e => {
-                          (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
-                        }}
-                        style={{
-                          padding: '7px 14px',
-                          cursor: 'pointer',
-                          fontSize: '13px',
-                          color: colors.foreground,
-                          backgroundColor: 'transparent',
-                        }}
-                      >
-                        {isHtmlTab(contextMenu.entry.name) ? 'Open HTML Preview' : 'Open Markdown Preview'}
-                      </div>
-                      <div
-                        style={{
-                          height: '1px',
-                          margin: '4px 0',
-                          backgroundColor: colors.tabHover,
-                        }}
-                      />
-                    </>
-                  )}
-                <div
-                  role="menuitem"
-                  data-testid="explorer-context-open-terminal"
-                  onClick={handleOpenTerminalFromContextMenu}
-                  onMouseEnter={e => {
-                    (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-                  }}
-                  onMouseLeave={e => {
-                    (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
-                  }}
-                  style={{
-                    padding: '7px 14px',
-                    cursor: 'pointer',
-                    fontSize: '13px',
-                    color: colors.foreground,
-                    backgroundColor: 'transparent',
-                  }}
-                >
-                  Open in Integrated Terminal
-                </div>
-                {(() => {
-                  const gitTarget = getContextGitTarget();
-                  return gitTarget ? (
-                    <GitSubmenu target={gitTarget} colors={colors} onPick={handleGitActionFromContextMenu} />
-                  ) : null;
-                })()}
-                <div
-                  style={{
-                    height: '1px',
-                    margin: '4px 0',
-                    backgroundColor: colors.tabHover,
-                  }}
-                />
-                {(contextMenu.entry === null || contextMenu.entry.isDirectory) && (
+                {itemMenu && (
                   <>
-                    <div
-                      role="menuitem"
-                      data-testid="explorer-context-new-file"
-                      onClick={handleNewFileFromContextMenu}
-                      onMouseEnter={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-                      }}
-                      onMouseLeave={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
-                      }}
-                      style={{
-                        padding: '7px 14px',
-                        cursor: 'pointer',
-                        fontSize: '13px',
-                        color: colors.foreground,
-                        backgroundColor: 'transparent',
-                      }}
-                    >
-                      New File…
-                    </div>
-                    <div
-                      role="menuitem"
-                      data-testid="explorer-context-new-folder"
-                      onClick={handleNewFolderFromContextMenu}
-                      onMouseEnter={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-                      }}
-                      onMouseLeave={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
-                      }}
-                      style={{
-                        padding: '7px 14px',
-                        cursor: 'pointer',
-                        fontSize: '13px',
-                        color: colors.foreground,
-                        backgroundColor: 'transparent',
-                      }}
-                    >
-                      New Folder…
-                    </div>
-                    {onToggleFavoriteFolder && (
+                  {onOpenPreviewFromTree &&
+                    itemMenu.entry &&
+                    !itemMenu.entry.isDirectory &&
+                    isPreviewableTab(itemMenu.entry.name) && (
                       <>
                         <div
-                          style={{
-                            height: '1px',
-                            margin: '4px 0',
-                            backgroundColor: colors.tabHover,
-                          }}
-                        />
-                        <div
                           role="menuitem"
-                          data-testid="explorer-context-toggle-favorite"
-                          onClick={handleToggleFavoriteFromContextMenu}
+                          data-testid="explorer-context-open-preview"
+                          onClick={handleOpenPreviewFromContextMenu}
                           onMouseEnter={e => {
                             (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
                           }}
@@ -1849,27 +1828,273 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                             backgroundColor: 'transparent',
                           }}
                         >
-                          {isFolderFavorited(contextMenu.targetDirPath)
-                            ? 'Remove from Favorites'
-                            : 'Add to Favorites'}
+                          {isHtmlTab(itemMenu.entry.name) ? 'Open HTML Preview' : 'Open Markdown Preview'}
                         </div>
+                        <div
+                          style={{
+                            height: '1px',
+                            margin: '4px 0',
+                            backgroundColor: colors.tabHover,
+                          }}
+                        />
                       </>
                     )}
+                  <div
+                    role="menuitem"
+                    data-testid="explorer-context-open-terminal"
+                    onClick={handleOpenTerminalFromContextMenu}
+                    onMouseEnter={e => {
+                      (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
+                    }}
+                    onMouseLeave={e => {
+                      (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
+                    }}
+                    style={{
+                      padding: '7px 14px',
+                      cursor: 'pointer',
+                      fontSize: '13px',
+                      color: colors.foreground,
+                      backgroundColor: 'transparent',
+                    }}
+                  >
+                    Open in Integrated Terminal
+                  </div>
+                  {(() => {
+                    const gitTarget = getContextGitTarget();
+                    return gitTarget ? (
+                      <GitSubmenu target={gitTarget} colors={colors} onPick={handleGitActionFromContextMenu} />
+                    ) : null;
+                  })()}
+                  <div
+                    style={{
+                      height: '1px',
+                      margin: '4px 0',
+                      backgroundColor: colors.tabHover,
+                    }}
+                  />
+                  {(itemMenu.entry === null || itemMenu.entry.isDirectory) && (
+                    <>
+                      <div
+                        role="menuitem"
+                        data-testid="explorer-context-new-file"
+                        onClick={handleNewFileFromContextMenu}
+                        onMouseEnter={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
+                        }}
+                        onMouseLeave={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
+                        }}
+                        style={{
+                          padding: '7px 14px',
+                          cursor: 'pointer',
+                          fontSize: '13px',
+                          color: colors.foreground,
+                          backgroundColor: 'transparent',
+                        }}
+                      >
+                        New File…
+                      </div>
+                      <div
+                        role="menuitem"
+                        data-testid="explorer-context-new-folder"
+                        onClick={handleNewFolderFromContextMenu}
+                        onMouseEnter={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
+                        }}
+                        onMouseLeave={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
+                        }}
+                        style={{
+                          padding: '7px 14px',
+                          cursor: 'pointer',
+                          fontSize: '13px',
+                          color: colors.foreground,
+                          backgroundColor: 'transparent',
+                        }}
+                      >
+                        New Folder…
+                      </div>
+                      {onToggleFavoriteFolder && (
+                        <>
+                          <div
+                            style={{
+                              height: '1px',
+                              margin: '4px 0',
+                              backgroundColor: colors.tabHover,
+                            }}
+                          />
+                          <div
+                            role="menuitem"
+                            data-testid="explorer-context-toggle-favorite"
+                            onClick={handleToggleFavoriteFromContextMenu}
+                            onMouseEnter={e => {
+                              (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
+                            }}
+                            onMouseLeave={e => {
+                              (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
+                            }}
+                            style={{
+                              padding: '7px 14px',
+                              cursor: 'pointer',
+                              fontSize: '13px',
+                              color: colors.foreground,
+                              backgroundColor: 'transparent',
+                            }}
+                          >
+                            {isFolderFavorited(itemMenu.targetDirPath)
+                              ? 'Remove from Favorites'
+                              : 'Add to Favorites'}
+                          </div>
+                        </>
+                      )}
+                    </>
+                  )}
+                  {itemMenu.entry?.isDirectory && (
+                    <>
+                      <div
+                        style={{
+                          height: '1px',
+                          margin: '4px 0',
+                          backgroundColor: colors.tabHover,
+                        }}
+                      />
+                      <div
+                        role="menuitem"
+                        data-testid="explorer-context-open-folder"
+                        onClick={handleOpenFolderFromContextMenu}
+                        onMouseEnter={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
+                        }}
+                        onMouseLeave={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
+                        }}
+                        style={{
+                          padding: '7px 14px',
+                          cursor: 'pointer',
+                          fontSize: '13px',
+                          color: colors.foreground,
+                          backgroundColor: 'transparent',
+                        }}
+                      >
+                        Open Folder
+                      </div>
+                      <div
+                        style={{
+                          height: '1px',
+                          margin: '4px 0',
+                          backgroundColor: colors.tabHover,
+                        }}
+                      />
+                    </>
+                  )}
+                  {itemMenu.entry && (
+                    <>
+                      <div
+                        role="menuitem"
+                        data-testid="explorer-context-copy-path"
+                        onClick={() => handleCopyPathFromContextMenu(false)}
+                        onMouseEnter={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
+                        }}
+                        onMouseLeave={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
+                        }}
+                        style={{
+                          padding: '7px 14px',
+                          cursor: 'pointer',
+                          fontSize: '13px',
+                          color: colors.foreground,
+                          backgroundColor: 'transparent',
+                        }}
+                      >
+                        Copy Path
+                      </div>
+                      <div
+                        role="menuitem"
+                        data-testid="explorer-context-copy-relative-path"
+                        onClick={() => handleCopyPathFromContextMenu(true)}
+                        onMouseEnter={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
+                        }}
+                        onMouseLeave={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
+                        }}
+                        style={{
+                          padding: '7px 14px',
+                          cursor: 'pointer',
+                          fontSize: '13px',
+                          color: colors.foreground,
+                          backgroundColor: 'transparent',
+                        }}
+                      >
+                        Copy Relative Path
+                      </div>
+                      <div
+                        style={{
+                          height: '1px',
+                          margin: '4px 0',
+                          backgroundColor: colors.tabHover,
+                        }}
+                      />
+                      <div
+                        role="menuitem"
+                        data-testid="explorer-context-rename"
+                        onClick={handleStartRenameFromContextMenu}
+                        onMouseEnter={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
+                        }}
+                        onMouseLeave={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
+                        }}
+                        style={{
+                          padding: '7px 14px',
+                          cursor: 'pointer',
+                          fontSize: '13px',
+                          color: colors.foreground,
+                          backgroundColor: 'transparent',
+                        }}
+                      >
+                        Rename…
+                      </div>
+                      <div
+                        role="menuitem"
+                        data-testid="explorer-context-delete"
+                        onClick={handleStartDeleteFromContextMenu}
+                        onMouseEnter={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
+                        }}
+                        onMouseLeave={e => {
+                          (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
+                        }}
+                        style={{
+                          padding: '7px 14px',
+                          cursor: 'pointer',
+                          fontSize: '13px',
+                          color: '#e06c75',
+                          backgroundColor: 'transparent',
+                        }}
+                      >
+                        Delete
+                      </div>
+                    </>
+                  )}
                   </>
                 )}
-                {contextMenu.entry?.isDirectory && (
+                {contextMenu.panelId && onHidePanel && (
                   <>
-                    <div
-                      style={{
-                        height: '1px',
-                        margin: '4px 0',
-                        backgroundColor: colors.tabHover,
-                      }}
-                    />
+                    {itemMenu && (
+                      <div
+                        style={{
+                          height: '1px',
+                          margin: '4px 0',
+                          backgroundColor: colors.tabHover,
+                        }}
+                      />
+                    )}
                     <div
                       role="menuitem"
-                      data-testid="explorer-context-open-folder"
-                      onClick={handleOpenFolderFromContextMenu}
+                      data-testid="explorer-context-hide-panel"
+                      onClick={handleHidePanelFromContextMenu}
                       onMouseEnter={e => {
                         (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
                       }}
@@ -1884,105 +2109,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                         backgroundColor: 'transparent',
                       }}
                     >
-                      Open Folder
-                    </div>
-                    <div
-                      style={{
-                        height: '1px',
-                        margin: '4px 0',
-                        backgroundColor: colors.tabHover,
-                      }}
-                    />
-                  </>
-                )}
-                {contextMenu.entry && (
-                  <>
-                    <div
-                      role="menuitem"
-                      data-testid="explorer-context-copy-path"
-                      onClick={() => handleCopyPathFromContextMenu(false)}
-                      onMouseEnter={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-                      }}
-                      onMouseLeave={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
-                      }}
-                      style={{
-                        padding: '7px 14px',
-                        cursor: 'pointer',
-                        fontSize: '13px',
-                        color: colors.foreground,
-                        backgroundColor: 'transparent',
-                      }}
-                    >
-                      Copy Path
-                    </div>
-                    <div
-                      role="menuitem"
-                      data-testid="explorer-context-copy-relative-path"
-                      onClick={() => handleCopyPathFromContextMenu(true)}
-                      onMouseEnter={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-                      }}
-                      onMouseLeave={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
-                      }}
-                      style={{
-                        padding: '7px 14px',
-                        cursor: 'pointer',
-                        fontSize: '13px',
-                        color: colors.foreground,
-                        backgroundColor: 'transparent',
-                      }}
-                    >
-                      Copy Relative Path
-                    </div>
-                    <div
-                      style={{
-                        height: '1px',
-                        margin: '4px 0',
-                        backgroundColor: colors.tabHover,
-                      }}
-                    />
-                    <div
-                      role="menuitem"
-                      data-testid="explorer-context-rename"
-                      onClick={handleStartRenameFromContextMenu}
-                      onMouseEnter={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-                      }}
-                      onMouseLeave={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
-                      }}
-                      style={{
-                        padding: '7px 14px',
-                        cursor: 'pointer',
-                        fontSize: '13px',
-                        color: colors.foreground,
-                        backgroundColor: 'transparent',
-                      }}
-                    >
-                      Rename…
-                    </div>
-                    <div
-                      role="menuitem"
-                      data-testid="explorer-context-delete"
-                      onClick={handleStartDeleteFromContextMenu}
-                      onMouseEnter={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-                      }}
-                      onMouseLeave={e => {
-                        (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
-                      }}
-                      style={{
-                        padding: '7px 14px',
-                        cursor: 'pointer',
-                        fontSize: '13px',
-                        color: '#e06c75',
-                        backgroundColor: 'transparent',
-                      }}
-                    >
-                      Delete
+                      {getHidePanelLabel(contextMenu.panelId)}
                     </div>
                   </>
                 )}

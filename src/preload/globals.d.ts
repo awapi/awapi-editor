@@ -1,4 +1,5 @@
 import type { EncodingKind } from '../shared/encodings';
+import type { SidebarPanelId, SidebarPanelVisibility } from '../shared/sidebarPanels';
 import type {
   PtyCreateOptions,
   PtyCreateResult,
@@ -111,6 +112,8 @@ declare global {
         explorerFolderPath?: string | null;
         explorerVisible?: boolean;
         favoriteFolders?: string[];
+        /** Left sidebar panel visibility (View → Panels). Missing entries = visible. */
+        sidebarPanels?: Partial<SidebarPanelVisibility>;
       }>;
       /** Merges the given fields into the stored settings. */
       saveSettings: (settings: {
@@ -122,6 +125,8 @@ declare global {
         explorerFolderPath?: string | null;
         explorerVisible?: boolean;
         favoriteFolders?: string[];
+        /** Left sidebar panel visibility (View → Panels). Missing entries = visible. */
+        sidebarPanels?: Partial<SidebarPanelVisibility>;
       }) => Promise<boolean>;
       applyNativeTheme: (theme: string) => Promise<void>;
       getDefaultSessionDir: () => Promise<string>;
@@ -207,6 +212,12 @@ declare global {
       onGoToLine: (callback: () => void) => void;
       onToggleWhitespace: (callback: () => void) => void;
       onToggleExplorer: (callback: () => void) => void;
+      /** View → Panels → <panel> clicked: flip that left sidebar panel's visibility (main window only). */
+      onToggleSidebarPanel: (callback: (id: SidebarPanelId) => void) => void;
+      /** View → Panels → Show All Panels clicked. */
+      onShowAllSidebarPanels: (callback: () => void) => void;
+      /** Reports the main window's sidebar panel visibility so the View → Panels checkmarks stay in sync. */
+      setSidebarPanelVisibility: (visibility: SidebarPanelVisibility) => Promise<void>;
       onToggleSplitView: (callback: () => void) => void;
       onToggleTerminal: (callback: () => void) => void;
       onNewTerminal: (callback: () => void) => void;

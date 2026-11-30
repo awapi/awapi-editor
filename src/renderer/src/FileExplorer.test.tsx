@@ -2,7 +2,12 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ThemeProvider } from './theme/ThemeContext';
-import { SIDEBAR_PANEL_HEIGHTS_KEY, MIN_PANEL_BODY_HEIGHT, SIDEBAR_ROW_HEIGHT } from './sidebarPanels';
+import {
+  SIDEBAR_PANEL_HEIGHTS_KEY,
+  MIN_PANEL_BODY_HEIGHT,
+  SIDEBAR_ROW_HEIGHT,
+  type SidebarPanelVisibility,
+} from './sidebarPanels';
 import FileExplorer, {
   OPEN_EDITORS_MAX_HEIGHT,
   FAVORITES_MAX_HEIGHT,
@@ -13,6 +18,7 @@ import FileExplorer, {
   sortFavoriteFolders,
   clampMenuPosition,
   getRelativePath,
+  getHidePanelLabel,
   type ExplorerEntry,
 } from './FileExplorer';
 
@@ -50,6 +56,13 @@ describe('FileExplorer utility functions', () => {
     expect(getRelativePath('/Users/dev/project', '/Users/dev/project')).toBe('.');
     expect(getRelativePath('/Users/dev/project-other/a.ts', '/Users/dev/project')).toBe('/Users/dev/project-other/a.ts');
     expect(getRelativePath('/Users/dev/a.ts', null)).toBe('/Users/dev/a.ts');
+  });
+
+  it('labels the panel header "Hide" item after the View → Panels label', () => {
+    expect(getHidePanelLabel('openEditors')).toBe('Hide Open Editors');
+    expect(getHidePanelLabel('favorites')).toBe('Hide Favorites');
+    expect(getHidePanelLabel('sourceControl')).toBe('Hide Source Control');
+    expect(getHidePanelLabel('folderTree')).toBe('Hide Folder Tree');
   });
 
   it('clamps popup menus inside the viewport', () => {
@@ -1154,6 +1167,206 @@ describe('FileExplorer component', () => {
       expect(screen.queryByTestId('source-control-body')).toBeNull();
       expect(screen.queryByTestId('explorer-sash-sourceControl')).toBeNull();
       expect(window.localStorage.getItem('awapi.explorer.sourceControlExpanded')).toBe('false');
+    });
+
+    describe('hidden panels (View → Panels)', () => {
+      const allVisible: SidebarPanelVisibility = { openEditors: true, favorites: true, sourceControl: true, folderTree: true };
+
+      const renderWithVisibility = (
+        overrides: Partial<SidebarPanelVisibility>,
+        {
+          gitRepo = false,
+          folder = '/workspace/awapi-editor' as string | null,
+          onHidePanel = undefined as ((id: string) => void) | undefined,
+        } = {},
+      ) => {
+        if (gitRepo) {
+          Object.assign((window as any).electronAPI, {
+            getGitStatus: vi.fn(async () => ({ ok: false, reason: 'not-a-repo' })),
+            watchGitRepo: vi.fn(async () => {}),
+            onGitRepoChanged: vi.fn(() => () => {}),
+            getGitSourceControl: vi.fn(async () => sourceControlResult),
+          });
+        }
+        const ui = (visibility: SidebarPanelVisibility) => (
+          <ThemeProvider>
+            <FileExplorer
+              isOpen={true}
+              rootFolderPath={folder}
+              tabs={[{ id: 'tab-1', title: 'a.ts', filePath: '/workspace/awapi-editor/a.ts' }]}
+              activeTabId="tab-1"
+              onSelectTab={vi.fn()}
+              onCloseTab={vi.fn()}
+              onOpenFileFromTree={vi.fn()}
+              onPickFolder={vi.fn()}
+              onCloseExplorer={vi.fn()}
+              panelVisibility={visibility}
+              onHidePanel={onHidePanel}
+            />
+          </ThemeProvider>
+        );
+        const result = render(ui({ ...allVisible, ...overrides }));
+        return { ...result, setVisibility: (next: Partial<SidebarPanelVisibility>) => result.rerender(ui({ ...allVisible, ...next })) };
+      };
+
+      it('does not render hidden panels at all, header included', async () => {
+        renderWithVisibility({ openEditors: false, favorites: false }, { gitRepo: true });
+        await screen.findByTestId('source-control-body');
+        expect(screen.queryByTestId('explorer-open-editors-section')).toBeNull();
+        expect(screen.queryByTestId('explorer-open-editors-header')).toBeNull();
+        expect(screen.queryByTestId('explorer-favorites-section')).toBeNull();
+        expect(screen.queryByTestId('explorer-favorites-header')).toBeNull();
+        expect(screen.queryByTestId('explorer-sash-openEditors')).toBeNull();
+        expect(screen.queryByTestId('explorer-sash-favorites')).toBeNull();
+        // The remaining panels keep their sash and the folder tree still fills.
+        expect(screen.getByTestId('explorer-sash-sourceControl')).toBeTruthy();
+        expect(screen.getByTestId('explorer-tree').style.flex).toBe('1 1 0px');
+      });
+
+      it('resizes the remaining panels against each other when a panel between them is hidden', async () => {
+        const rectSpy = mockBodyHeights({ 'explorer-open-editors-list': 100, 'explorer-tree': 300 });
+        try {
+          renderWithVisibility({ favorites: false });
+          await screen.findByTestId('explorer-tree');
+          const sash = screen.getByTestId('explorer-sash-openEditors');
+          fireEvent.mouseDown(sash, { clientY: 100 });
+          fireEvent.mouseMove(window, { clientY: 180 });
+          fireEvent.mouseUp(window);
+          expect(screen.getByTestId('explorer-open-editors-list').style.height).toBe('180px');
+          expect(screen.getByTestId('explorer-tree').style.height).toBe('');
+          // Dragging stops at the tree's minimum height.
+          fireEvent.mouseDown(sash, { clientY: 0 });
+          fireEvent.mouseMove(window, { clientY: 5000 });
+          fireEvent.mouseUp(window);
+          expect(screen.getByTestId('explorer-open-editors-list').style.height).toBe(
+            `${100 + 300 - MIN_PANEL_BODY_HEIGHT}px`,
+          );
+        } finally {
+          rectSpy.mockRestore();
+        }
+      });
+
+      it('lets the last visible expanded panel fill the sidebar when the folder tree is hidden', async () => {
+        const { setVisibility } = renderWithVisibility({ folderTree: false }, { gitRepo: true });
+        await screen.findByTestId('source-control-body');
+        expect(screen.queryByTestId('explorer-folder-section')).toBeNull();
+        expect(screen.queryByTestId('explorer-root-folder-header')).toBeNull();
+        expect(screen.queryByTestId('explorer-no-folder')).toBeNull();
+        expect(screen.getByTestId('source-control-body').style.flex).toBe('1 1 0px');
+        expect(screen.queryByTestId('explorer-sash-sourceControl')).toBeNull();
+        expect(screen.getByTestId('explorer-sash-favorites')).toBeTruthy();
+
+        // Hiding Source Control as well reflows: Favorites becomes the filler.
+        setVisibility({ folderTree: false, sourceControl: false });
+        expect(screen.queryByTestId('source-control-header')).toBeNull();
+        expect(screen.getByTestId('explorer-favorites-list').style.flex).toBe('1 1 0px');
+        expect(screen.queryByTestId('explorer-sash-favorites')).toBeNull();
+        expect(screen.getByTestId('explorer-sash-openEditors')).toBeTruthy();
+
+        // Showing the folder tree again restores it as the filler.
+        setVisibility({});
+        expect(await screen.findByTestId('explorer-tree')).toBeTruthy();
+        expect(screen.getByTestId('explorer-tree').style.flex).toBe('1 1 0px');
+        expect(screen.getByTestId('explorer-sash-favorites')).toBeTruthy();
+      });
+
+      it('hides the "No folder opened" placeholder with the folder tree and lets the panels fill', () => {
+        const { setVisibility } = renderWithVisibility({}, { folder: null });
+        expect(screen.getByTestId('explorer-no-folder')).toBeTruthy();
+        // The placeholder absorbs free space, so nothing fills.
+        expect(screen.getByTestId('explorer-favorites-list').style.flex).toBe('0 1 auto');
+
+        setVisibility({ folderTree: false });
+        expect(screen.queryByTestId('explorer-no-folder')).toBeNull();
+        expect(screen.getByTestId('explorer-favorites-list').style.flex).toBe('1 1 0px');
+      });
+
+      it('does not query Source Control while it is hidden', async () => {
+        renderWithVisibility({ sourceControl: false }, { gitRepo: true });
+        await screen.findByTestId('explorer-tree');
+        expect((window as any).electronAPI.getGitSourceControl).not.toHaveBeenCalled();
+        expect(screen.queryByTestId('source-control-header')).toBeNull();
+      });
+
+      describe('panel header context menu', () => {
+        it('offers only "Hide <Panel>" on the Open Editors, Favorites and Source Control headers', async () => {
+          const onHidePanel = vi.fn();
+          renderWithVisibility({}, { gitRepo: true, onHidePanel });
+          await screen.findByTestId('source-control-body');
+
+          const cases: Array<[string, string, string]> = [
+            ['explorer-open-editors-header', 'openEditors', 'Hide Open Editors'],
+            ['explorer-favorites-header', 'favorites', 'Hide Favorites'],
+            ['source-control-header', 'sourceControl', 'Hide Source Control'],
+          ];
+          for (const [header, id, label] of cases) {
+            fireEvent.contextMenu(screen.getByTestId(header), { clientX: 30, clientY: 40 });
+            const menu = screen.getByTestId('explorer-context-menu');
+            expect(menu.querySelectorAll('[role="menuitem"]')).toHaveLength(1);
+            expect(screen.queryByTestId('explorer-context-new-file')).toBeNull();
+            expect(screen.queryByTestId('explorer-context-open-terminal')).toBeNull();
+            expect(screen.getByTestId('explorer-context-hide-panel').textContent).toBe(label);
+            fireEvent.click(screen.getByTestId('explorer-context-hide-panel'));
+            expect(onHidePanel).toHaveBeenLastCalledWith(id);
+            expect(screen.queryByTestId('explorer-context-menu')).toBeNull();
+          }
+          // Right-clicking a header did not toggle its section.
+          expect(screen.getByTestId('explorer-open-editors-list')).toBeTruthy();
+          expect(screen.getByTestId('explorer-favorites-list')).toBeTruthy();
+        });
+
+        it('shows the panel name in the "Hide" item', () => {
+          renderWithVisibility({}, { onHidePanel: vi.fn() });
+          fireEvent.contextMenu(screen.getByTestId('explorer-favorites-header'));
+          expect(screen.getByTestId('explorer-context-hide-panel').textContent).toBe('Hide Favorites');
+          fireEvent.click(screen.getByTestId('explorer-context-menu-backdrop'));
+          expect(screen.queryByTestId('explorer-context-menu')).toBeNull();
+        });
+
+        it('adds "Hide Folder Tree" to the existing root folder header menu', async () => {
+          const onHidePanel = vi.fn();
+          renderWithVisibility({}, { onHidePanel });
+          await screen.findByTestId('explorer-tree');
+          fireEvent.contextMenu(screen.getByTestId('explorer-root-folder-header'));
+          // The existing folder items are kept.
+          expect(screen.getByTestId('explorer-context-new-file')).toBeTruthy();
+          expect(screen.getByTestId('explorer-context-new-folder')).toBeTruthy();
+          expect(screen.getByTestId('explorer-context-open-terminal')).toBeTruthy();
+          expect(screen.getByTestId('explorer-context-hide-panel').textContent).toBe('Hide Folder Tree');
+          fireEvent.click(screen.getByTestId('explorer-context-hide-panel'));
+          expect(onHidePanel).toHaveBeenCalledWith('folderTree');
+          expect(screen.queryByTestId('explorer-context-menu')).toBeNull();
+        });
+
+        it('does not offer "Hide" from the tree background or entries', async () => {
+          renderWithVisibility({}, { onHidePanel: vi.fn() });
+          await screen.findByTestId('explorer-tree');
+          fireEvent.contextMenu(screen.getByTestId('explorer-tree'));
+          expect(screen.getByTestId('explorer-context-new-file')).toBeTruthy();
+          expect(screen.queryByTestId('explorer-context-hide-panel')).toBeNull();
+        });
+
+        it('keeps the native browser menu on headers when hiding is not supported', async () => {
+          renderWithVisibility({}, { gitRepo: true });
+          await screen.findByTestId('source-control-body');
+          fireEvent.contextMenu(screen.getByTestId('explorer-open-editors-header'));
+          fireEvent.contextMenu(screen.getByTestId('source-control-header'));
+          expect(screen.queryByTestId('explorer-context-menu')).toBeNull();
+          // The root folder header still opens its folder menu, without a "Hide" item.
+          fireEvent.contextMenu(screen.getByTestId('explorer-root-folder-header'));
+          expect(screen.getByTestId('explorer-context-new-file')).toBeTruthy();
+          expect(screen.queryByTestId('explorer-context-hide-panel')).toBeNull();
+        });
+      });
+
+      it('shows a hint when every visible panel is unavailable', async () => {
+        renderWithVisibility(
+          { openEditors: false, favorites: false, folderTree: false },
+          { folder: null },
+        );
+        expect(screen.getByTestId('explorer-no-panels').textContent).toContain('View');
+        expect(screen.queryByTestId('source-control-header')).toBeNull();
+      });
     });
   });
 

@@ -11,11 +11,14 @@ import {
   getPanelBodyStyle,
   getPanelMode,
   getPanelSectionStyle,
+  getVisiblePanelStates,
   loadPanelHeights,
+  shouldFillLastPanel,
   resizeAtSash,
   sanitizePanelHeights,
   savePanelHeights,
   type SidebarPanelState,
+  type SidebarPanelVisibility,
 } from './sidebarPanels';
 
 const MIN = MIN_PANEL_BODY_HEIGHT;
@@ -245,5 +248,69 @@ describe('sidebarRowStyle', () => {
   it('gives every sidebar list row the same fixed, non-shrinking height', () => {
     expect(SIDEBAR_ROW_HEIGHT).toBe(25);
     expect(sidebarRowStyle).toEqual({ height: '25px', boxSizing: 'border-box', flexShrink: 0 });
+  });
+});
+
+describe('getVisiblePanelStates', () => {
+  const allVisible: SidebarPanelVisibility = { openEditors: true, favorites: true, sourceControl: true, folderTree: true };
+  const expanded = { openEditors: true, favorites: false, sourceControl: true, folderTree: true };
+  const ids = (states: SidebarPanelState[]) => states.map(s => s.id);
+
+  it('includes every available panel in display order with its expanded state', () => {
+    const states = getVisiblePanelStates({ visibility: allVisible, expanded, sourceControlAvailable: true, hasFolder: true });
+    expect(states).toEqual([
+      { id: 'openEditors', expanded: true },
+      { id: 'favorites', expanded: false },
+      { id: 'sourceControl', expanded: true },
+      { id: 'folderTree', expanded: true },
+    ]);
+  });
+
+  it('omits hidden panels', () => {
+    const states = getVisiblePanelStates({
+      visibility: { ...allVisible, openEditors: false, sourceControl: false },
+      expanded,
+      sourceControlAvailable: true,
+      hasFolder: true,
+    });
+    expect(ids(states)).toEqual(['favorites', 'folderTree']);
+  });
+
+  it('omits Source Control outside a Git repo and the folder tree without a folder, even when visible', () => {
+    const states = getVisiblePanelStates({ visibility: allVisible, expanded, sourceControlAvailable: false, hasFolder: false });
+    expect(ids(states)).toEqual(['openEditors', 'favorites']);
+  });
+
+  it('returns nothing when every panel is hidden', () => {
+    const none: SidebarPanelVisibility = { openEditors: false, favorites: false, sourceControl: false, folderTree: false };
+    expect(getVisiblePanelStates({ visibility: none, expanded, sourceControlAvailable: true, hasFolder: true })).toEqual([]);
+  });
+
+  it('feeds computePanelLayout so the last visible expanded panel fills and sashes skip hidden panels', () => {
+    const states = getVisiblePanelStates({
+      visibility: { ...allVisible, favorites: false, folderTree: false },
+      expanded: { openEditors: true, favorites: true, sourceControl: true, folderTree: true },
+      sourceControlAvailable: true,
+      hasFolder: true,
+    });
+    const layout = computePanelLayout(states, shouldFillLastPanel(false, true));
+    expect(layout.expandedIds).toEqual(['openEditors', 'sourceControl']);
+    expect(layout.fillerId).toBe('sourceControl');
+    expect(layout.sashes).toEqual([{ above: 'openEditors', below: 'sourceControl' }]);
+  });
+});
+
+describe('shouldFillLastPanel', () => {
+  it('fills when a folder is open (folder tree visible or not)', () => {
+    expect(shouldFillLastPanel(true, true)).toBe(true);
+    expect(shouldFillLastPanel(false, true)).toBe(true);
+  });
+
+  it('does not fill while the "No folder opened" placeholder sits below the panels', () => {
+    expect(shouldFillLastPanel(true, false)).toBe(false);
+  });
+
+  it('fills when the folder tree panel is hidden and no folder is open', () => {
+    expect(shouldFillLastPanel(false, false)).toBe(true);
   });
 });

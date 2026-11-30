@@ -93,6 +93,12 @@ import {
   appMenuAlwaysOnTopWindow,
   ALWAYS_ON_TOP_MENU_ID,
 } from './alwaysOnTop';
+import { buildSidebarPanelsSubmenu, syncSidebarPanelMenuItems } from './sidebarPanelsMenu';
+import {
+  normalizeSidebarPanelVisibility,
+  type SidebarPanelId,
+  type SidebarPanelVisibility,
+} from '../shared/sidebarPanels';
 import {
   type EncodingKind,
   DEFAULT_ENCODING,
@@ -532,6 +538,36 @@ ipcMain.handle('settings:save', async (_, settings: AppSettings) => {
     return false;
   }
 });
+
+// ── Sidebar panel visibility (View → Panels) ────────────────────────────────
+// The main window's renderer owns the state and persists it (settings.sidebarPanels);
+// main mirrors it only to render the menu checkmarks. Seeded from settings so the
+// menu is correct before the renderer has loaded.
+let sidebarPanelVisibility: SidebarPanelVisibility | null = null;
+
+function getSidebarPanelVisibility(): SidebarPanelVisibility {
+  if (!sidebarPanelVisibility) {
+    sidebarPanelVisibility = normalizeSidebarPanelVisibility(loadAppSettings().sidebarPanels);
+  }
+  return sidebarPanelVisibility;
+}
+
+/** Renderer → Main: the main window's current panel visibility (after any change, and at startup). */
+ipcMain.handle('view:setSidebarPanelVisibility', (event, raw: unknown) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return;
+  sidebarPanelVisibility = normalizeSidebarPanelVisibility(raw);
+  syncSidebarPanelMenuItems(Menu.getApplicationMenu(), sidebarPanelVisibility);
+});
+
+function requestSidebarPanelToggle(id: SidebarPanelId): void {
+  // Undo Electron's automatic checkbox flip; the checkmark follows the renderer's report.
+  syncSidebarPanelMenuItems(Menu.getApplicationMenu(), getSidebarPanelVisibility());
+  mainWindow?.webContents.send('menu:toggleSidebarPanel', id);
+}
+
+function requestShowAllSidebarPanels(): void {
+  mainWindow?.webContents.send('menu:showAllSidebarPanels');
+}
 
 // Sync the native OS title-bar appearance with the app's theme selection.
 ipcMain.handle('theme:applyNative', (_, theme: string) => {
@@ -2122,6 +2158,14 @@ function rebuildAppMenu(): void {
           label: 'Toggle File Explorer',
           accelerator: TOGGLE_EXPLORER_ACCELERATOR,
           click: () => mainWindow?.webContents.send('menu:toggleExplorer'),
+        },
+        {
+          // Main window only: pop-outs have no sidebar.
+          label: 'Panels',
+          submenu: buildSidebarPanelsSubmenu(getSidebarPanelVisibility(), {
+            onToggle: requestSidebarPanelToggle,
+            onShowAll: requestShowAllSidebarPanels,
+          }),
         },
         {
           label: 'Toggle Terminal',

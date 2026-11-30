@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react';
+import { SIDEBAR_PANEL_IDS, type SidebarPanelId, type SidebarPanelVisibility } from '../../shared/sidebarPanels';
 
 /**
  * Layout helpers for the stacked, collapsible sections of the File Explorer
@@ -12,9 +13,11 @@ import type { CSSProperties } from 'react';
  * - A sash sits below each expanded, non-filler panel. Dragging it resizes the
  *   neighbouring expanded panels (zero-sum, cascading to farther panels once a
  *   neighbour hits the minimum); the filler's height is implicit.
+ * - A panel hidden via View → Panels is left out of the layout entirely, so the
+ *   remaining panels reflow exactly as if it did not exist.
  */
 
-export type SidebarPanelId = 'openEditors' | 'favorites' | 'sourceControl' | 'folderTree';
+export type { SidebarPanelId, SidebarPanelVisibility };
 
 /** Body heights (px, header excluded) set by dragging a sash. Missing = auto-size. */
 export type SidebarPanelHeights = Partial<Record<SidebarPanelId, number>>;
@@ -65,7 +68,47 @@ export const sidebarRowStyle: CSSProperties = {
   flexShrink: 0,
 };
 
-const PANEL_IDS: readonly SidebarPanelId[] = ['openEditors', 'favorites', 'sourceControl', 'folderTree'];
+const PANEL_IDS: readonly SidebarPanelId[] = SIDEBAR_PANEL_IDS;
+
+export interface VisiblePanelStatesInput {
+  /** User-chosen visibility (View → Panels). */
+  visibility: SidebarPanelVisibility;
+  /** Collapsed/expanded state of each panel. */
+  expanded: Record<SidebarPanelId, boolean>;
+  /** Whether Source Control has anything to show (a Git repository is open). */
+  sourceControlAvailable: boolean;
+  /** Whether a folder is open (the folder tree section exists). */
+  hasFolder: boolean;
+}
+
+/**
+ * The panels that are actually rendered, in display order: hidden panels are
+ * omitted, as are Source Control outside a Git repository and the folder tree
+ * when no folder is open.
+ */
+export function getVisiblePanelStates({
+  visibility,
+  expanded,
+  sourceControlAvailable,
+  hasFolder,
+}: VisiblePanelStatesInput): SidebarPanelState[] {
+  return PANEL_IDS.filter(id => {
+    if (!visibility[id]) return false;
+    if (id === 'sourceControl') return sourceControlAvailable;
+    if (id === 'folderTree') return hasFolder;
+    return true;
+  }).map(id => ({ id, expanded: expanded[id] }));
+}
+
+/**
+ * Whether the last expanded panel should fill the sidebar's remaining height.
+ * Only the "No folder opened" placeholder (shown while the folder tree panel is
+ * visible but no folder is open) sits below the panels and absorbs free space;
+ * otherwise nothing does, so the last expanded panel fills it.
+ */
+export function shouldFillLastPanel(folderTreeVisible: boolean, hasFolder: boolean): boolean {
+  return hasFolder || !folderTreeVisible;
+}
 
 /**
  * Determines which panel fills the remaining height and where the sashes go.

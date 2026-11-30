@@ -28,6 +28,22 @@ import {
   isSvgPath,
   getImageFormatLabel,
 } from '../../shared/images';
+import {
+  DEFAULT_SIDEBAR_PANEL_VISIBILITY,
+  isSidebarPanelId,
+  normalizeSidebarPanelVisibility,
+  type SidebarPanelId,
+  type SidebarPanelVisibility,
+} from '../../shared/sidebarPanels';
+import {
+  hidePanel,
+  isSidebarShown,
+  revealFolderTree,
+  showAllPanels,
+  toggleExplorer,
+  togglePanel,
+  type ExplorerVisibilityState,
+} from './explorerVisibility';
 import CsvGridEditor from './CsvGridEditor';
 import ImageViewer, { type ImageViewerMetadata } from './ImageViewer';
 import TerminalPanel from './TerminalPanel';
@@ -108,6 +124,16 @@ const App: React.FC = () => {
   const [explorerRefreshToken, setExplorerRefreshToken] = useState(0);
   const explorerSettingsReadyRef = React.useRef(false);
   const explorerOverriddenByArgsRef = React.useRef(false);
+  /** Which left sidebar panels are shown (View → Panels); persisted as settings.sidebarPanels. */
+  const [sidebarPanelVisibility, setSidebarPanelVisibility] = useState<SidebarPanelVisibility>(
+    () => ({ ...DEFAULT_SIDEBAR_PANEL_VISIBILITY }),
+  );
+  /** Set once persisted panel visibility has been applied, so defaults are never reported/saved first. */
+  const [sidebarPanelsReady, setSidebarPanelsReady] = useState(false);
+  const explorerVisibility: ExplorerVisibilityState = { explorerOpen: isExplorerOpen, panels: sidebarPanelVisibility };
+  const explorerVisibilityRef = React.useRef(explorerVisibility);
+  explorerVisibilityRef.current = explorerVisibility;
+  const sidebarShown = isSidebarShown(explorerVisibility);
   const [tabContextMenu, setTabContextMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
   const [closedTabs, setClosedTabs] = useState<Tab[]>([]);
   const [renameTarget, setRenameTarget] = useState<{ tabId: string; currentName: string } | null>(null);
@@ -325,6 +351,37 @@ const App: React.FC = () => {
     });
   }, [isExplorerOpen, explorerFolderPath, favoriteFolders]);
 
+  // Persist sidebar panel visibility and mirror it to main for the View → Panels checkmarks
+  // (also re-sent after a renderer reload, since this runs once the settings are applied).
+  useEffect(() => {
+    if (isPopoutMode || !sidebarPanelsReady) return;
+    const w = window as any;
+    w.electronAPI?.saveSettings?.({ sidebarPanels: sidebarPanelVisibility });
+    void w.electronAPI?.setSidebarPanelVisibility?.(sidebarPanelVisibility);
+  }, [sidebarPanelVisibility, sidebarPanelsReady]);
+
+  /** Applies a sidebar open/panel-visibility transition (see explorerVisibility.ts). */
+  const applyExplorerVisibility = React.useCallback((next: ExplorerVisibilityState) => {
+    setIsExplorerOpen(next.explorerOpen);
+    setSidebarPanelVisibility(next.panels);
+  }, []);
+
+  /** Panel header context menu → "Hide <Panel>" (same state path as View → Panels). */
+  const handleHideSidebarPanel = React.useCallback((id: SidebarPanelId) => {
+    applyExplorerVisibility(hidePanel(explorerVisibilityRef.current, id));
+  }, [applyExplorerVisibility]);
+
+  const handleToggleExplorer = React.useCallback(() => {
+    applyExplorerVisibility(toggleExplorer(explorerVisibilityRef.current));
+  }, [applyExplorerVisibility]);
+
+  /** Opens the sidebar on a newly chosen folder, making sure the folder tree is visible. */
+  const revealExplorerFolder = React.useCallback((dirPath: string) => {
+    setExplorerFolderPath(dirPath);
+    setIsExplorerOpen(true);
+    setSidebarPanelVisibility(revealFolderTree);
+  }, []);
+
   const handleToggleFavoriteFolder = React.useCallback((dirPath: string) => {
     if (!dirPath) return;
     const normTarget = normalizePathForCompare(dirPath);
@@ -343,13 +400,12 @@ const App: React.FC = () => {
     try {
       const selected = await w.electronAPI.openExplorerFolderDialog();
       if (selected) {
-        setExplorerFolderPath(selected);
-        setIsExplorerOpen(true);
+        revealExplorerFolder(selected);
       }
     } catch (err) {
       console.error('Failed to open folder in Explorer:', err);
     }
-  }, []);
+  }, [revealExplorerFolder]);
 
   const pinTab = React.useCallback((tabId: string) => {
     setTabs(prev =>
@@ -606,12 +662,18 @@ const App: React.FC = () => {
                   setIsExplorerOpen(settings.explorerVisible);
                 }
               }
+              if (settings.sidebarPanels !== undefined) {
+                const panels = normalizeSidebarPanelVisibility(settings.sidebarPanels);
+                // A folder passed on the command line must be visible.
+                setSidebarPanelVisibility(explorerOverriddenByArgsRef.current ? revealFolderTree(panels) : panels);
+              }
             }
           } catch {
             // ignore settings load error
           }
         }
         explorerSettingsReadyRef.current = true;
+        setSidebarPanelsReady(true);
       })();
       } // end else (non-popout)
     }
@@ -859,8 +921,18 @@ const App: React.FC = () => {
 
       w.electronAPI.onToggleExplorer?.(() => {
         if (!isPopoutMode) {
-          setIsExplorerOpen(prev => !prev);
+          handleToggleExplorer();
         }
+      });
+
+      // View → Panels (main window only: pop-outs have no sidebar).
+      w.electronAPI.onToggleSidebarPanel?.((id: unknown) => {
+        if (isPopoutMode || !isSidebarPanelId(id)) return;
+        applyExplorerVisibility(togglePanel(explorerVisibilityRef.current, id));
+      });
+
+      w.electronAPI.onShowAllSidebarPanels?.(() => {
+        if (!isPopoutMode) applyExplorerVisibility(showAllPanels());
       });
 
       w.electronAPI.onOpenFolder?.(() => {
@@ -1054,8 +1126,7 @@ const App: React.FC = () => {
       w.electronAPI.onOpenFolderFromArgs?.((dirPath: string) => {
         if (isPopoutMode || typeof dirPath !== 'string' || !dirPath.trim()) return;
         explorerOverriddenByArgsRef.current = true;
-        setExplorerFolderPath(dirPath);
-        setIsExplorerOpen(true);
+        revealExplorerFolder(dirPath);
       });
 
       // Handle global drag and drop
@@ -1394,8 +1465,7 @@ const App: React.FC = () => {
     if (!tab?.filePath) return;
     const dir = getParentDirPath(tab.filePath);
     if (!dir) return;
-    setExplorerFolderPath(dir);
-    setIsExplorerOpen(true);
+    revealExplorerFolder(dir);
   };
 
   // Terminals open in the file's folder, or the home folder for unsaved tabs.
@@ -2023,7 +2093,9 @@ const App: React.FC = () => {
       >
       {!isPopoutMode && (
         <FileExplorer
-          isOpen={isExplorerOpen}
+          isOpen={sidebarShown}
+          panelVisibility={sidebarPanelVisibility}
+          onHidePanel={handleHideSidebarPanel}
           rootFolderPath={explorerFolderPath}
           tabs={tabs}
           activeTabId={activeTabId}
@@ -2143,10 +2215,10 @@ const App: React.FC = () => {
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px', paddingRight: '8px', flexShrink: 0 }}>
           <button
             data-testid="explorer-toggle"
-            aria-label={isExplorerOpen ? 'Hide File Explorer' : 'Show File Explorer'}
-            aria-pressed={isExplorerOpen}
-            onClick={() => setIsExplorerOpen(prev => !prev)}
-            title={isExplorerOpen ? 'Hide File Explorer (Cmd/Ctrl+B)' : 'Show File Explorer (Cmd/Ctrl+B)'}
+            aria-label={sidebarShown ? 'Hide File Explorer' : 'Show File Explorer'}
+            aria-pressed={sidebarShown}
+            onClick={handleToggleExplorer}
+            title={sidebarShown ? 'Hide File Explorer (Cmd/Ctrl+B)' : 'Show File Explorer (Cmd/Ctrl+B)'}
             style={{
               width: '28px',
               height: '24px',
@@ -2157,9 +2229,9 @@ const App: React.FC = () => {
               cursor: 'pointer',
               borderRadius: '4px',
               border: `1px solid ${colors.tabHover}`,
-              backgroundColor: isExplorerOpen ? colors.tabActiveBackground : colors.tabBackground,
+              backgroundColor: sidebarShown ? colors.tabActiveBackground : colors.tabBackground,
               color: colors.foreground,
-              opacity: isExplorerOpen ? 1 : 0.55,
+              opacity: sidebarShown ? 1 : 0.55,
             }}
           >
             <svg

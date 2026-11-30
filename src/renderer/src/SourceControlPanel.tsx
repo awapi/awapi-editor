@@ -169,6 +169,8 @@ export interface SourceControlPanelProps {
   bodyStyle?: React.CSSProperties;
   /** Ref to the scrollable body, so the Explorer can measure it while resizing. */
   bodyRef?: React.Ref<HTMLDivElement>;
+  /** Right-click on the section header (the Explorer opens its "Hide Source Control" menu). */
+  onHeaderContextMenu?: (event: React.MouseEvent<HTMLDivElement>) => void;
 }
 
 /**
@@ -194,6 +196,7 @@ export const SourceControlPanel: React.FC<SourceControlPanelProps> = ({
   sectionStyle,
   bodyStyle,
   bodyRef,
+  onHeaderContextMenu,
 }) => {
   const { colors } = useTheme();
   const [internalExpanded, setInternalExpanded] = useState<boolean>(loadSourceControlExpanded);
@@ -504,12 +507,16 @@ export const SourceControlPanel: React.FC<SourceControlPanelProps> = ({
         role="button"
         aria-expanded={expanded}
         onClick={toggleExpanded}
+        onContextMenu={onHeaderContextMenu}
         style={{ ...headerStyle, borderTop: 'none', flexShrink: 0 }}
       >
         {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         <span style={{ flexGrow: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>Source Control</span>
         {repoTarget && (
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '1px', textTransform: 'none' }}>
+          <span
+            data-testid="source-control-header-actions"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', marginRight: '2px', textTransform: 'none' }}
+          >
             {headerButton('source-control-commit-btn', 'Commit…', <Check size={14} />, () => onGitAction('commit', repoTarget))}
             {headerButton('source-control-pull-btn', 'Pull', <ArrowDownToLine size={13} />, () => onGitAction('pull', repoTarget))}
             {headerButton('source-control-push-btn', 'Push', <ArrowUpFromLine size={13} />, () => onGitAction('push', repoTarget))}

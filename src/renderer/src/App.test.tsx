@@ -2466,6 +2466,150 @@ describe('Editor Core Tests', () => {
   });
 
   describe('File Explorer Sidebar integration', () => {
+    describe('sidebar panel visibility (View → Panels)', () => {
+      const ALL_VISIBLE = { openEditors: true, favorites: true, sourceControl: true, folderTree: true };
+      let togglePanelCb: ((id: unknown) => void) | undefined;
+      let showAllCb: (() => void) | undefined;
+
+      const setupApi = (settings: Record<string, unknown>) => {
+        const api = (window as any).electronAPI;
+        togglePanelCb = undefined;
+        showAllCb = undefined;
+        api.loadSettings = vi.fn().mockResolvedValue(settings);
+        api.saveSettings = vi.fn().mockResolvedValue(true);
+        api.setSidebarPanelVisibility = vi.fn().mockResolvedValue(undefined);
+        api.readDirectory = vi.fn(async (dirPath: string) => ({ ok: true, dirPath, name: 'proj', entries: [] }));
+        api.onToggleSidebarPanel = vi.fn((cb: (id: unknown) => void) => {
+          togglePanelCb = cb;
+        });
+        api.onShowAllSidebarPanels = vi.fn((cb: () => void) => {
+          showAllCb = cb;
+        });
+        return api;
+      };
+
+      it('restores persisted visibility, reports it to main, and hides/shows panels from the menu', async () => {
+        const api = setupApi({
+          explorerVisible: true,
+          explorerFolderPath: '/workspace/proj',
+          sidebarPanels: { favorites: false },
+        });
+        render(<ThemeProvider><App /></ThemeProvider>);
+
+        await waitFor(() => screen.getByTestId('explorer-folder-section'));
+        expect(screen.queryByTestId('explorer-favorites-section')).toBeNull();
+        expect(screen.getByTestId('explorer-open-editors-section')).toBeTruthy();
+        // Main only ever hears the persisted state (never the defaults first).
+        await waitFor(() => expect(api.setSidebarPanelVisibility).toHaveBeenCalled());
+        expect(api.setSidebarPanelVisibility.mock.calls[0][0]).toEqual({ ...ALL_VISIBLE, favorites: false });
+
+        act(() => togglePanelCb!('openEditors'));
+        await waitFor(() => expect(screen.queryByTestId('explorer-open-editors-section')).toBeNull());
+        const hiddenTwo = { ...ALL_VISIBLE, favorites: false, openEditors: false };
+        expect(api.setSidebarPanelVisibility).toHaveBeenLastCalledWith(hiddenTwo);
+        expect(api.saveSettings).toHaveBeenCalledWith({ sidebarPanels: hiddenTwo });
+
+        // Unknown ids from the menu are ignored.
+        const callsBefore = api.setSidebarPanelVisibility.mock.calls.length;
+        act(() => togglePanelCb!('bogus'));
+        expect(api.setSidebarPanelVisibility.mock.calls.length).toBe(callsBefore);
+
+        // Hiding every remaining panel hides the whole sidebar area.
+        act(() => togglePanelCb!('sourceControl'));
+        act(() => togglePanelCb!('folderTree'));
+        await waitFor(() => expect(screen.queryByTestId('file-explorer-sidebar')).toBeNull());
+        expect(screen.getByTestId('explorer-toggle').getAttribute('aria-pressed')).toBe('false');
+        expect(api.setSidebarPanelVisibility).toHaveBeenLastCalledWith({
+          openEditors: false,
+          favorites: false,
+          sourceControl: false,
+          folderTree: false,
+        });
+
+        // Show All Panels brings everything back.
+        act(() => showAllCb!());
+        await waitFor(() => screen.getByTestId('explorer-favorites-section'));
+        expect(screen.getByTestId('explorer-open-editors-section')).toBeTruthy();
+        expect(screen.getByTestId('explorer-folder-section')).toBeTruthy();
+        expect(api.setSidebarPanelVisibility).toHaveBeenLastCalledWith(ALL_VISIBLE);
+      });
+
+      it('restores every panel when the File Explorer is toggled on while all panels are hidden', async () => {
+        const api = setupApi({
+          explorerVisible: true,
+          sidebarPanels: { openEditors: false, favorites: false, sourceControl: false, folderTree: false },
+        });
+        render(<ThemeProvider><App /></ThemeProvider>);
+        await waitFor(() => expect(api.setSidebarPanelVisibility).toHaveBeenCalled());
+        expect(screen.queryByTestId('file-explorer-sidebar')).toBeNull();
+
+        fireEvent.click(screen.getByTestId('explorer-toggle'));
+        await waitFor(() => screen.getByTestId('file-explorer-sidebar'));
+        expect(screen.getByTestId('explorer-open-editors-section')).toBeTruthy();
+        expect(screen.getByTestId('explorer-favorites-section')).toBeTruthy();
+        expect(api.setSidebarPanelVisibility).toHaveBeenLastCalledWith(ALL_VISIBLE);
+
+        // Toggling again simply closes it, keeping the panels visible.
+        fireEvent.click(screen.getByTestId('explorer-toggle'));
+        await waitFor(() => expect(screen.queryByTestId('file-explorer-sidebar')).toBeNull());
+        expect(api.setSidebarPanelVisibility).toHaveBeenLastCalledWith(ALL_VISIBLE);
+      });
+
+      it('opens a closed sidebar when a panel is shown from the menu', async () => {
+        setupApi({ explorerVisible: false, sidebarPanels: { favorites: false } });
+        render(<ThemeProvider><App /></ThemeProvider>);
+        await waitFor(() => expect(togglePanelCb).toBeDefined());
+        await waitFor(() => expect((window as any).electronAPI.setSidebarPanelVisibility).toHaveBeenCalled());
+        expect(screen.queryByTestId('file-explorer-sidebar')).toBeNull();
+
+        act(() => togglePanelCb!('favorites'));
+        await waitFor(() => screen.getByTestId('explorer-favorites-section'));
+      });
+
+      it('hides a panel from its header context menu through the same state as View → Panels', async () => {
+        const api = setupApi({ explorerVisible: true, explorerFolderPath: '/workspace/proj' });
+        render(<ThemeProvider><App /></ThemeProvider>);
+        await waitFor(() => screen.getByTestId('explorer-folder-section'));
+        await waitFor(() => expect(api.setSidebarPanelVisibility).toHaveBeenCalled());
+
+        fireEvent.contextMenu(screen.getByTestId('explorer-open-editors-header'));
+        fireEvent.click(screen.getByTestId('explorer-context-hide-panel'));
+        await waitFor(() => expect(screen.queryByTestId('explorer-open-editors-section')).toBeNull());
+        const hidden = { ...ALL_VISIBLE, openEditors: false };
+        expect(api.setSidebarPanelVisibility).toHaveBeenLastCalledWith(hidden);
+        expect(api.saveSettings).toHaveBeenCalledWith({ sidebarPanels: hidden });
+
+        // The Folder Tree header keeps its folder menu and gains "Hide Folder Tree".
+        fireEvent.contextMenu(screen.getByTestId('explorer-root-folder-header'));
+        expect(screen.getByTestId('explorer-context-new-file')).toBeTruthy();
+        fireEvent.click(screen.getByTestId('explorer-context-hide-panel'));
+        await waitFor(() => expect(screen.queryByTestId('explorer-folder-section')).toBeNull());
+        expect(api.setSidebarPanelVisibility).toHaveBeenLastCalledWith({ ...hidden, folderTree: false });
+
+        // View → Panels can show it again.
+        act(() => togglePanelCb!('openEditors'));
+        await waitFor(() => screen.getByTestId('explorer-open-editors-section'));
+        expect(api.setSidebarPanelVisibility).toHaveBeenLastCalledWith({ ...ALL_VISIBLE, folderTree: false });
+      });
+
+      it('makes a hidden folder tree visible when a folder is opened', async () => {
+        let folderCb: ((dirPath: string) => void) | undefined;
+        const api = setupApi({ explorerVisible: true, sidebarPanels: { folderTree: false } });
+        api.onOpenFolderFromArgs = vi.fn((cb: (dirPath: string) => void) => {
+          folderCb = cb;
+        });
+        render(<ThemeProvider><App /></ThemeProvider>);
+        await waitFor(() => expect(api.setSidebarPanelVisibility).toHaveBeenCalled());
+        expect(screen.queryByTestId('explorer-no-folder')).toBeNull();
+
+        await act(async () => {
+          folderCb!('/workspace/proj');
+        });
+        await waitFor(() => screen.getByTestId('explorer-folder-section'));
+        expect(api.setSidebarPanelVisibility).toHaveBeenLastCalledWith(ALL_VISIBLE);
+      });
+    });
+
     it('toggles File Explorer from the toolbar and View menu, opens a tab folder from the tab context menu, and opens files on click', async () => {
       let toggleExplorerCb: (() => void) | undefined;
       const api = (window as any).electronAPI;

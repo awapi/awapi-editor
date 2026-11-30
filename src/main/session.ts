@@ -2,6 +2,7 @@ import { app } from 'electron';
 import { join } from 'path';
 import * as fs from 'fs';
 import type { EncodingKind } from '../shared/encodings';
+import type { SidebarPanelVisibility } from '../shared/sidebarPanels';
 
 /** Line-ending kinds supported by the editor. */
 type EolKind = 'LF' | 'CRLF';
@@ -27,6 +28,8 @@ export interface AppSettings {
   explorerVisible?: boolean;
   /** Bookmarked / favorite folder paths shown in the File Explorer sidebar. */
   favoriteFolders?: string[];
+  /** Visible (true) / hidden (false) left sidebar panels (View → Panels). Missing = visible. */
+  sidebarPanels?: Partial<SidebarPanelVisibility>;
 }
 
 /** Lazily compute settings file path (not at module load time) */

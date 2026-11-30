@@ -210,6 +210,26 @@ describe('SourceControlPanel component', () => {
     expect(screen.getByTestId('source-control-body')).toBeTruthy();
   });
 
+  it('spaces the header action buttons apart and away from the count badge', () => {
+    renderPanel();
+    const actions = screen.getByTestId('source-control-header-actions');
+    expect(actions.style.gap).toBe('5px');
+    expect(actions.style.marginRight).toBe('2px');
+    expect(actions.contains(screen.getByTestId('source-control-commit-btn'))).toBe(true);
+    expect(actions.contains(screen.getByTestId('source-control-refresh-btn'))).toBe(true);
+    expect(actions.contains(screen.getByTestId('source-control-count'))).toBe(false);
+    expect(screen.getByTestId('source-control-commit-btn').style.width).toBe('20px');
+    expect(screen.getByTestId('source-control-commit-btn').style.height).toBe('20px');
+  });
+
+  it('forwards a right-click on the header without toggling the section', () => {
+    const onHeaderContextMenu = vi.fn();
+    renderPanel({ onHeaderContextMenu });
+    fireEvent.contextMenu(screen.getByTestId('source-control-header'));
+    expect(onHeaderContextMenu).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('source-control-body')).toBeTruthy();
+  });
+
   it('opens the diff on row click (staged rows compare with the index)', () => {
     const { onGitAction } = renderPanel();
     fireEvent.click(screen.getByTestId('source-control-row-staged-src/staged.ts'));

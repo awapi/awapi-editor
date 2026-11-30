@@ -225,3 +225,40 @@ describe('popout test harness', () => {
     expect(screen.queryByTestId('add-tab-button')).toBeNull();
   });
 });
+
+describe('Pop-out sidebar panels (View → Panels)', () => {
+  beforeAll(async () => {
+    window.location.hash = '#popout';
+    vi.resetModules();
+    App = (await import('./App')).default;
+    ThemeProvider = (await import('./theme/ThemeContext')).ThemeProvider as any;
+  });
+
+  it('ignores panel menu events and never reports or saves panel visibility', async () => {
+    let togglePanel: ((id: string) => void) | undefined;
+    let showAll: (() => void) | undefined;
+    const api = createElectronApiMock({
+      getPopoutData: vi.fn().mockResolvedValue(null),
+      getAlwaysOnTop: vi.fn().mockResolvedValue(false),
+      onToggleSidebarPanel: vi.fn((cb: (id: string) => void) => {
+        togglePanel = cb;
+      }),
+      onShowAllSidebarPanels: vi.fn((cb: () => void) => {
+        showAll = cb;
+      }),
+      setSidebarPanelVisibility: vi.fn().mockResolvedValue(undefined),
+      saveSettings: vi.fn().mockResolvedValue(true),
+    }) as any;
+    (window as any).electronAPI = api;
+    render(<ThemeProvider><App /></ThemeProvider>);
+    await waitFor(() => expect(api.getPopoutData).toHaveBeenCalled());
+
+    act(() => {
+      togglePanel?.('favorites');
+      showAll?.();
+    });
+    expect(screen.queryByTestId('file-explorer-sidebar')).toBeNull();
+    expect(api.setSidebarPanelVisibility).not.toHaveBeenCalled();
+    expect(api.saveSettings).not.toHaveBeenCalledWith(expect.objectContaining({ sidebarPanels: expect.anything() }));
+  });
+});

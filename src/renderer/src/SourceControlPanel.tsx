@@ -27,6 +27,7 @@ import {
 } from '../../shared/git';
 import type { GitMenuAction, GitTarget } from './gitMenu';
 import { GIT_ERROR_COLOR, gitButtonStyle } from './GitDialogCommon';
+import { sidebarRowStyle } from './sidebarPanels';
 
 /** localStorage key remembering whether the Source Control section is expanded. */
 export const SOURCE_CONTROL_EXPANDED_KEY = 'awapi.explorer.sourceControlExpanded';
@@ -114,7 +115,13 @@ export function getGroupOperationPaths(files: GitSourceControlFile[], repoRoot: 
   return hasConflicts ? files.map(f => f.absPath) : [repoRoot];
 }
 
-function loadExpanded(): boolean {
+/** True when the Source Control section renders (a repository, or a Git error to show). */
+export function isSourceControlVisible(result: GitSourceControlResult | null): boolean {
+  return !!result && (result.ok || result.reason === 'error');
+}
+
+/** Persisted expanded state of the Source Control section (defaults to expanded). */
+export function loadSourceControlExpanded(): boolean {
   try {
     return window.localStorage.getItem(SOURCE_CONTROL_EXPANDED_KEY) !== 'false';
   } catch {
@@ -122,7 +129,7 @@ function loadExpanded(): boolean {
   }
 }
 
-function saveExpanded(expanded: boolean): void {
+export function saveSourceControlExpanded(expanded: boolean): void {
   try {
     window.localStorage.setItem(SOURCE_CONTROL_EXPANDED_KEY, expanded ? 'true' : 'false');
   } catch {
@@ -152,6 +159,16 @@ export interface SourceControlPanelProps {
   /** Called after stage / unstage / discard so the panel and the Explorer overlays refresh. */
   onChanged: () => void;
   maxListHeight?: number;
+  /** Controlled expanded state; the panel manages (and persists) its own when omitted. */
+  expanded?: boolean;
+  /** Called on header click when `expanded` is controlled. */
+  onToggleExpanded?: () => void;
+  /** Overrides for the outer section style (used by the Explorer's resizable layout). */
+  sectionStyle?: React.CSSProperties;
+  /** Overrides for the scrollable body style (height / flex sizing). */
+  bodyStyle?: React.CSSProperties;
+  /** Ref to the scrollable body, so the Explorer can measure it while resizing. */
+  bodyRef?: React.Ref<HTMLDivElement>;
 }
 
 /**
@@ -172,9 +189,16 @@ export const SourceControlPanel: React.FC<SourceControlPanelProps> = ({
   onOpenDiff,
   onChanged,
   maxListHeight = SOURCE_CONTROL_MAX_HEIGHT,
+  expanded: controlledExpanded,
+  onToggleExpanded,
+  sectionStyle,
+  bodyStyle,
+  bodyRef,
 }) => {
   const { colors } = useTheme();
-  const [expanded, setExpanded] = useState<boolean>(loadExpanded);
+  const [internalExpanded, setInternalExpanded] = useState<boolean>(loadSourceControlExpanded);
+  const isControlled = controlledExpanded !== undefined;
+  const expanded = isControlled ? controlledExpanded : internalExpanded;
   const [collapsedGroups, setCollapsedGroups] = useState<Set<SourceControlGroup>>(new Set());
   const [hoveredRow, setHoveredRow] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -182,8 +206,12 @@ export const SourceControlPanel: React.FC<SourceControlPanelProps> = ({
   const [pendingDiscard, setPendingDiscard] = useState<PendingDiscard | null>(null);
 
   const toggleExpanded = () => {
-    setExpanded(prev => {
-      saveExpanded(!prev);
+    if (isControlled) {
+      onToggleExpanded?.();
+      return;
+    }
+    setInternalExpanded(prev => {
+      saveSourceControlExpanded(!prev);
       return !prev;
     });
   };
@@ -224,7 +252,7 @@ export const SourceControlPanel: React.FC<SourceControlPanelProps> = ({
   }, [pendingDiscard]);
 
   // Not a repository (or Git missing): the section is hidden entirely.
-  if (!result || (!result.ok && result.reason !== 'error')) return null;
+  if (!result || !isSourceControlVisible(result)) return null;
 
   const ok: OkResult | null = result.ok ? result : null;
   const repoRoot = ok?.repoRoot ?? '';
@@ -330,11 +358,11 @@ export const SourceControlPanel: React.FC<SourceControlPanelProps> = ({
         onMouseEnter={() => setHoveredRow(key)}
         onMouseLeave={() => setHoveredRow(prev => (prev === key ? null : prev))}
         style={{
+          ...sidebarRowStyle,
           display: 'flex',
           alignItems: 'center',
           gap: '6px',
-          padding: '2px 8px 2px 22px',
-          minHeight: '22px',
+          padding: '0 8px 0 22px',
           cursor: 'pointer',
           fontSize: '13px',
           backgroundColor: hovered ? colors.tabHover : 'transparent',
@@ -423,11 +451,11 @@ export const SourceControlPanel: React.FC<SourceControlPanelProps> = ({
           data-testid={`source-control-group-header-${group}`}
           onClick={() => toggleGroup(group)}
           style={{
+            ...sidebarRowStyle,
             display: 'flex',
             alignItems: 'center',
             gap: '4px',
-            padding: '2px 8px 2px 8px',
-            minHeight: '22px',
+            padding: '0 8px',
             fontSize: '11px',
             fontWeight: 600,
             cursor: 'pointer',
@@ -467,13 +495,16 @@ export const SourceControlPanel: React.FC<SourceControlPanelProps> = ({
   const repoTarget = ok ? getRepoTarget(repoRoot) : null;
 
   return (
-    <div data-testid="source-control-section" style={{ flexShrink: 0, display: 'flex', flexDirection: 'column' }}>
+    <div
+      data-testid="source-control-section"
+      style={{ flexShrink: 0, display: 'flex', flexDirection: 'column', ...sectionStyle }}
+    >
       <div
         data-testid="source-control-header"
         role="button"
         aria-expanded={expanded}
         onClick={toggleExpanded}
-        style={{ ...headerStyle, borderTop: 'none' }}
+        style={{ ...headerStyle, borderTop: 'none', flexShrink: 0 }}
       >
         {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         <span style={{ flexGrow: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>Source Control</span>
@@ -495,6 +526,7 @@ export const SourceControlPanel: React.FC<SourceControlPanelProps> = ({
 
       {expanded && (
         <div
+          ref={bodyRef}
           data-testid="source-control-body"
           style={{
             padding: '2px 0 4px',
@@ -502,6 +534,7 @@ export const SourceControlPanel: React.FC<SourceControlPanelProps> = ({
             overflowY: 'auto',
             overflowX: 'hidden',
             borderBottom: `1px solid ${colors.tabHover}`,
+            ...bodyStyle,
           }}
         >
           {!ok && !result.ok && (

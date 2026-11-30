@@ -2,8 +2,10 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ThemeProvider } from './theme/ThemeContext';
+import { SIDEBAR_PANEL_HEIGHTS_KEY, MIN_PANEL_BODY_HEIGHT, SIDEBAR_ROW_HEIGHT } from './sidebarPanels';
 import FileExplorer, {
   OPEN_EDITORS_MAX_HEIGHT,
+  FAVORITES_MAX_HEIGHT,
   normalizePathForCompare,
   getPathBasename,
   getParentDirPath,
@@ -82,6 +84,7 @@ describe('FileExplorer component', () => {
   let dirChangeListener: ((dirPath: string) => void) | null = null;
 
   beforeEach(() => {
+    window.localStorage.clear();
     dirData.clear();
     dirChangeListener = null;
 
@@ -165,15 +168,17 @@ describe('FileExplorer component', () => {
     expect(openEditorsList.style.maxHeight).toBe(`${OPEN_EDITORS_MAX_HEIGHT}px`);
     expect(openEditorsList.style.overflowY).toBe('auto');
 
-    // Drag the horizontal splitter between Open Editors and Folder Tree to resize
-    const splitter = screen.getByTestId('explorer-sections-splitter');
+    // Drag the sash between Open Editors and Favorites: Open Editors grows, Favorites shrinks by the same amount
+    const splitter = screen.getByTestId('explorer-sash-openEditors');
     fireEvent.mouseDown(splitter, { clientY: 100 });
     fireEvent.mouseMove(window, { clientY: 160 });
     fireEvent.mouseUp(window);
     expect(openEditorsList.style.height).toBe(`${OPEN_EDITORS_MAX_HEIGHT + 60}px`);
+    expect(screen.getByTestId('explorer-favorites-list').style.height).toBe(`${FAVORITES_MAX_HEIGHT - 60}px`);
 
-    // Double-clicking the splitter resets back to auto-fit capped at OPEN_EDITORS_MAX_HEIGHT
+    // Double-clicking the sash resets both neighbours back to auto-fit capped at their defaults
     fireEvent.doubleClick(splitter);
+    expect(screen.getByTestId('explorer-favorites-list').style.maxHeight).toBe(`${FAVORITES_MAX_HEIGHT}px`);
     expect(openEditorsList.style.height).toBe('');
     expect(openEditorsList.style.maxHeight).toBe(`${OPEN_EDITORS_MAX_HEIGHT}px`);
 
@@ -221,6 +226,11 @@ describe('FileExplorer component', () => {
       expect(screen.getByTestId('explorer-folder-samples')).toBeTruthy();
       expect(screen.getByTestId('explorer-file-package.json')).toBeTruthy();
     });
+
+    // Tree rows and Open Editors rows share one uniform row height
+    for (const id of ['explorer-folder-samples', 'explorer-file-package.json', 'explorer-open-editor-tab-1']) {
+      expect(screen.getByTestId(id).style.height).toBe(`${SIDEBAR_ROW_HEIGHT}px`);
+    }
 
     // Relative subpath in Open Editors should be "src/renderer/src"
     expect(screen.getByTestId('explorer-open-editor-subpath-tab-1').textContent).toBe('src/renderer/src');
@@ -724,6 +734,7 @@ describe('FileExplorer component', () => {
     expect(screen.getByTestId('explorer-favorites-count').textContent).toBe('3');
     expect(screen.queryByTestId('explorer-favorites-empty')).toBeNull();
     expect(screen.getByTestId('explorer-favorite-item-awapi-editor')).toBeTruthy();
+    expect(screen.getByTestId('explorer-favorite-item-awapi-editor').style.height).toBe(`${SIDEBAR_ROW_HEIGHT}px`);
     expect(screen.getByTestId('explorer-favorite-item-docs')).toBeTruthy();
     expect(screen.getByTestId('explorer-favorite-item-samples')).toBeTruthy();
 
@@ -979,6 +990,171 @@ describe('FileExplorer component', () => {
     fireEvent.contextMenu(await screen.findByTestId('explorer-folder-samples'));
     expect(screen.getByTestId('explorer-context-menu')).toBeTruthy();
     expect(screen.queryByTestId('explorer-context-git')).toBeNull();
+  });
+
+  describe('resizable sections', () => {
+    const sourceControlResult = {
+      ok: true,
+      repoRoot: '/workspace/awapi-editor',
+      mergeInProgress: false,
+      branch: 'main',
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      noCommits: false,
+      staged: [],
+      unstaged: [{ path: 'README.md', kind: 'modified', absPath: '/workspace/awapi-editor/README.md' }],
+      conflicted: [],
+    };
+
+    const renderWithFolder = (gitRepo = false) => {
+      if (gitRepo) {
+        Object.assign((window as any).electronAPI, {
+          getGitStatus: vi.fn(async () => ({ ok: false, reason: 'not-a-repo' })),
+          watchGitRepo: vi.fn(async () => {}),
+          onGitRepoChanged: vi.fn(() => () => {}),
+          getGitSourceControl: vi.fn(async () => sourceControlResult),
+        });
+      }
+      return render(
+        <ThemeProvider>
+          <FileExplorer
+            isOpen={true}
+            rootFolderPath="/workspace/awapi-editor"
+            tabs={[{ id: 'tab-1', title: 'a.ts', filePath: '/workspace/awapi-editor/a.ts' }]}
+            activeTabId="tab-1"
+            onSelectTab={vi.fn()}
+            onCloseTab={vi.fn()}
+            onOpenFileFromTree={vi.fn()}
+            onPickFolder={vi.fn()}
+            onCloseExplorer={vi.fn()}
+          />
+        </ThemeProvider>,
+      );
+    };
+
+    /** Mocks body heights of the sidebar sections (jsdom has no layout). */
+    const mockBodyHeights = (heights: Record<string, number>) =>
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        const height = heights[this.getAttribute('data-testid') ?? ''] ?? 0;
+        return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: height, width: 0, height, toJSON: () => ({}) } as DOMRect;
+      });
+
+    it('places sashes only between expanded sections and lets the folder tree fill the rest', async () => {
+      renderWithFolder();
+      await screen.findByTestId('explorer-tree');
+
+      expect(screen.getByTestId('explorer-sash-openEditors').getAttribute('role')).toBe('separator');
+      expect(screen.getByTestId('explorer-sash-favorites')).toBeTruthy();
+      // The filler (last expanded section) has no sash below it.
+      expect(screen.queryByTestId('explorer-sash-folderTree')).toBeNull();
+      expect(screen.getByTestId('explorer-tree').style.flex).toBe('1 1 0px');
+      expect(screen.getByTestId('explorer-tree').style.minHeight).toBe(`${MIN_PANEL_BODY_HEIGHT}px`);
+
+      // Collapsed sections show only their header and get no sash.
+      fireEvent.click(screen.getByTestId('explorer-favorites-header'));
+      expect(screen.queryByTestId('explorer-favorites-list')).toBeNull();
+      expect(screen.queryByTestId('explorer-sash-favorites')).toBeNull();
+      expect(screen.getByTestId('explorer-favorites-section').style.flex).toBe('0 0 auto');
+
+      // Collapsing the folder tree makes Open Editors the filler (so it has no sash).
+      fireEvent.click(screen.getByTestId('explorer-root-folder-header'));
+      expect(screen.queryByTestId('explorer-sash-openEditors')).toBeNull();
+      expect(screen.getByTestId('explorer-open-editors-list').style.flex).toBe('1 1 0px');
+      expect(screen.getByTestId('explorer-open-editors-list').style.maxHeight).toBe('none');
+    });
+
+    it('resizes a section against the filling folder tree, enforcing the minimum height', async () => {
+      const rectSpy = mockBodyHeights({
+        'explorer-open-editors-list': 100,
+        'explorer-favorites-list': 60,
+        'explorer-tree': 300,
+      });
+      try {
+        renderWithFolder();
+        await screen.findByTestId('explorer-tree');
+        const sash = screen.getByTestId('explorer-sash-favorites');
+
+        fireEvent.mouseDown(sash, { clientY: 200 });
+        fireEvent.mouseMove(window, { clientY: 280 });
+        expect(screen.getByTestId('explorer-favorites-list').style.height).toBe('140px');
+        // The filler's height stays implicit.
+        expect(screen.getByTestId('explorer-tree').style.height).toBe('');
+
+        // Dragging far up clamps at the minimum height, cascading to the section above.
+        fireEvent.mouseMove(window, { clientY: -500 });
+        expect(screen.getByTestId('explorer-favorites-list').style.height).toBe(`${MIN_PANEL_BODY_HEIGHT}px`);
+        expect(screen.getByTestId('explorer-open-editors-list').style.height).toBe(`${MIN_PANEL_BODY_HEIGHT}px`);
+
+        // Dragging far down is limited by the tree's room above its minimum; Open Editors is back to auto.
+        fireEvent.mouseMove(window, { clientY: 2000 });
+        expect(screen.getByTestId('explorer-open-editors-list').style.height).toBe('');
+        expect(screen.getByTestId('explorer-favorites-list').style.height).toBe(`${60 + 300 - MIN_PANEL_BODY_HEIGHT}px`);
+        fireEvent.mouseUp(window);
+
+        // Moving the mouse after release has no effect.
+        fireEvent.mouseMove(window, { clientY: 0 });
+        expect(screen.getByTestId('explorer-favorites-list').style.height).toBe(`${60 + 300 - MIN_PANEL_BODY_HEIGHT}px`);
+        expect(JSON.parse(window.localStorage.getItem(SIDEBAR_PANEL_HEIGHTS_KEY) ?? '{}')).toEqual({
+          favorites: 60 + 300 - MIN_PANEL_BODY_HEIGHT,
+        });
+      } finally {
+        rectSpy.mockRestore();
+      }
+    });
+
+    it('takes space from the next sections in order when a neighbour reaches its minimum (cascade)', async () => {
+      const rectSpy = mockBodyHeights({
+        'explorer-open-editors-list': 100,
+        'explorer-favorites-list': 60,
+        'explorer-tree': 300,
+      });
+      try {
+        renderWithFolder();
+        await screen.findByTestId('explorer-tree');
+        const sash = screen.getByTestId('explorer-sash-openEditors');
+        fireEvent.mouseDown(sash, { clientY: 0 });
+        fireEvent.mouseMove(window, { clientY: 50 });
+        fireEvent.mouseUp(window);
+        // Favorites gives 12px (60 → 48) and the tree the remaining 38px.
+        expect(screen.getByTestId('explorer-open-editors-list').style.height).toBe('150px');
+        expect(screen.getByTestId('explorer-favorites-list').style.height).toBe(`${MIN_PANEL_BODY_HEIGHT}px`);
+      } finally {
+        rectSpy.mockRestore();
+      }
+    });
+
+    it('resizes with the keyboard and restores persisted heights on the next mount', async () => {
+      const { unmount } = renderWithFolder();
+      await screen.findByTestId('explorer-tree');
+      const sash = screen.getByTestId('explorer-sash-openEditors');
+      fireEvent.keyDown(sash, { key: 'ArrowDown' });
+      fireEvent.keyDown(sash, { key: 'ArrowDown' });
+      expect(screen.getByTestId('explorer-open-editors-list').style.height).toBe(`${OPEN_EDITORS_MAX_HEIGHT + 20}px`);
+      unmount();
+
+      renderWithFolder();
+      await screen.findByTestId('explorer-tree');
+      expect(screen.getByTestId('explorer-open-editors-list').style.height).toBe(`${OPEN_EDITORS_MAX_HEIGHT + 20}px`);
+
+      fireEvent.doubleClick(screen.getByTestId('explorer-sash-openEditors'));
+      expect(screen.getByTestId('explorer-open-editors-list').style.height).toBe('');
+      expect(window.localStorage.getItem(SIDEBAR_PANEL_HEIGHTS_KEY)).toBeNull();
+    });
+
+    it('includes the Source Control section in the resizable layout', async () => {
+      renderWithFolder(true);
+      await screen.findByTestId('source-control-body');
+      const sash = screen.getByTestId('explorer-sash-sourceControl');
+      fireEvent.keyDown(sash, { key: 'ArrowUp' });
+      expect(screen.getByTestId('source-control-body').style.height).toBe('250px');
+
+      // Collapsing Source Control (persisted as before) removes its sash.
+      fireEvent.click(screen.getByTestId('source-control-header'));
+      expect(screen.queryByTestId('source-control-body')).toBeNull();
+      expect(screen.queryByTestId('explorer-sash-sourceControl')).toBeNull();
+      expect(window.localStorage.getItem('awapi.explorer.sourceControlExpanded')).toBe('false');
+    });
   });
 
   it('moves the context menu up when opened near the bottom of the window', async () => {

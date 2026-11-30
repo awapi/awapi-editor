@@ -9,7 +9,31 @@ import { getGitStatusForPath } from '../../shared/git';
 import { GitSubmenu } from './GitSubmenu';
 import { useGitActions } from './useGitActions';
 import { useSourceControl } from './useSourceControl';
-import { SourceControlPanel } from './SourceControlPanel';
+import {
+  SourceControlPanel,
+  SOURCE_CONTROL_MAX_HEIGHT,
+  isSourceControlVisible,
+  loadSourceControlExpanded,
+  saveSourceControlExpanded,
+} from './SourceControlPanel';
+import { PanelSash } from './PanelSash';
+import {
+  MAX_PANEL_BODY_HEIGHT,
+  applySashDrag,
+  clearPanelHeights,
+  computePanelLayout,
+  getPanelBodyStyle,
+  getPanelMode,
+  getPanelSectionStyle,
+  loadPanelHeights,
+  savePanelHeights,
+  type SidebarPanelHeights,
+  type SidebarPanelId,
+  type SidebarPanelLayout,
+  type SidebarPanelState,
+  type SidebarSash,
+  sidebarRowStyle,
+} from './sidebarPanels';
 import type { GitMenuAction, GitTarget } from './gitMenu';
 import { isHtmlTab, isPreviewableTab } from './markdown';
 
@@ -62,10 +86,29 @@ const MIN_WIDTH = 160;
 const MAX_WIDTH = 520;
 /** Default maximum height of the Open Editors list before it scrolls internally (~7 rows). */
 export const OPEN_EDITORS_MAX_HEIGHT = 180;
-export const MIN_OPEN_EDITORS_HEIGHT = 48;
-export const MAX_OPEN_EDITORS_HEIGHT = 500;
 /** Default maximum height of the Favorites list before it scrolls internally (~6 rows). */
 export const FAVORITES_MAX_HEIGHT = 160;
+/** Auto-size cap of each panel body until the user drags a sash (the folder tree always fills). */
+export const PANEL_DEFAULT_MAX_HEIGHTS: Readonly<Record<SidebarPanelId, number>> = {
+  openEditors: OPEN_EDITORS_MAX_HEIGHT,
+  favorites: FAVORITES_MAX_HEIGHT,
+  sourceControl: SOURCE_CONTROL_MAX_HEIGHT,
+  folderTree: MAX_PANEL_BODY_HEIGHT,
+};
+const PANEL_LABELS: Readonly<Record<SidebarPanelId, string>> = {
+  openEditors: 'Open Editors',
+  favorites: 'Favorites',
+  sourceControl: 'Source Control',
+  folderTree: 'Folder',
+};
+
+/** In-progress sash drag: the layout and every expanded panel's body height when it began. */
+interface SashDrag {
+  sash: SidebarSash;
+  layout: SidebarPanelLayout;
+  startHeights: SidebarPanelHeights;
+  startSizes: number[];
+}
 /** Name opacity for Git-ignored entries in the tree. */
 const IGNORED_OPACITY = 0.55;
 /** Positions the Git status overlay relative to a tree icon. */
@@ -202,11 +245,13 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   const { currentTheme, colors } = useTheme();
   const [width, setWidth] = useState<number>(DEFAULT_WIDTH);
   const [openEditorsExpanded, setOpenEditorsExpanded] = useState<boolean>(true);
-  /** Explicit height set by dragging the section splitter; null = auto-size up to OPEN_EDITORS_MAX_HEIGHT. */
-  const [openEditorsHeight, setOpenEditorsHeight] = useState<number | null>(null);
-  const [isDraggingSectionSplitter, setIsDraggingSectionSplitter] = useState<boolean>(false);
-  const openEditorsListRef = useRef<HTMLDivElement | null>(null);
   const [favoritesExpanded, setFavoritesExpanded] = useState<boolean>(true);
+  const [sourceControlExpanded, setSourceControlExpanded] = useState<boolean>(loadSourceControlExpanded);
+  /** Panel body heights set by dragging a sash (persisted); missing = auto-size. */
+  const [panelHeights, setPanelHeights] = useState<SidebarPanelHeights>(loadPanelHeights);
+  /** Scrollable body element of each panel, measured when a sash drag starts. */
+  const panelBodyRefs = useRef<Partial<Record<SidebarPanelId, HTMLDivElement | null>>>({});
+  const sashDragRef = useRef<SashDrag | null>(null);
   const [rootSectionExpanded, setRootSectionExpanded] = useState<boolean>(true);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
   const [entriesByDir, setEntriesByDir] = useState<Record<string, ExplorerEntry[]>>({});
@@ -246,6 +291,84 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
     refreshGitOverlays();
     refreshSourceControl();
   }, [refreshGitOverlays, refreshSourceControl]);
+
+  // Persist dragged panel heights (same localStorage mechanism as the Source Control expanded state).
+  useEffect(() => {
+    savePanelHeights(panelHeights);
+  }, [panelHeights]);
+
+  const toggleSourceControlExpanded = () => {
+    const next = !sourceControlExpanded;
+    setSourceControlExpanded(next);
+    saveSourceControlExpanded(next);
+  };
+
+  // Resizable section layout: collapsed sections show only their header; when a folder
+  // is open the last expanded section fills the remaining height.
+  const showSourceControl = !!rootFolderPath && isSourceControlVisible(sourceControl);
+  const panelStates: SidebarPanelState[] = [
+    { id: 'openEditors', expanded: openEditorsExpanded },
+    { id: 'favorites', expanded: favoritesExpanded },
+  ];
+  if (showSourceControl) panelStates.push({ id: 'sourceControl', expanded: sourceControlExpanded });
+  if (rootFolderPath) panelStates.push({ id: 'folderTree', expanded: rootSectionExpanded });
+  const panelLayout = computePanelLayout(panelStates, !!rootFolderPath);
+
+  const getModeOf = (id: SidebarPanelId) =>
+    getPanelMode(id, panelLayout.expandedIds.includes(id), panelLayout.fillerId);
+  const panelSectionStyle = (id: SidebarPanelId): React.CSSProperties => getPanelSectionStyle(getModeOf(id));
+  const panelBodyStyle = (id: SidebarPanelId): React.CSSProperties =>
+    getPanelBodyStyle(getModeOf(id), panelHeights[id], PANEL_DEFAULT_MAX_HEIGHTS[id]);
+  const panelBodyRef = (id: SidebarPanelId) => (el: HTMLDivElement | null) => {
+    panelBodyRefs.current[id] = el;
+  };
+
+  /** Current body height of a panel (falls back to its stored / default height when unmeasurable). */
+  const measurePanelBody = (id: SidebarPanelId): number => {
+    const measured = panelBodyRefs.current[id]?.getBoundingClientRect().height ?? 0;
+    if (measured > 0) return measured;
+    return panelHeights[id] ?? PANEL_DEFAULT_MAX_HEIGHTS[id];
+  };
+
+  const handleSashResizeStart = (sash: SidebarSash) => {
+    sashDragRef.current = {
+      sash,
+      layout: panelLayout,
+      startHeights: panelHeights,
+      startSizes: panelLayout.expandedIds.map(measurePanelBody),
+    };
+  };
+
+  const handleSashResize = (deltaY: number) => {
+    const drag = sashDragRef.current;
+    if (!drag) return;
+    setPanelHeights(applySashDrag(drag.startHeights, drag.layout, drag.sash.above, drag.startSizes, deltaY));
+  };
+
+  const handleSashResizeEnd = () => {
+    sashDragRef.current = null;
+  };
+
+  const handleSashReset = (sash: SidebarSash) => {
+    setPanelHeights(prev => clearPanelHeights(prev, sash.below ? [sash.above, sash.below] : [sash.above]));
+  };
+
+  /** Sash below the given section, when it is expanded and isn't the filler. */
+  const renderSashBelow = (id: SidebarPanelId) => {
+    const sash = panelLayout.sashes.find(candidate => candidate.above === id);
+    if (!sash) return null;
+    return (
+      <PanelSash
+        testId={`explorer-sash-${id}`}
+        ariaLabel={`Resize ${PANEL_LABELS[id]} section`}
+        title={`Drag to resize ${PANEL_LABELS[id]} height (double-click to reset)`}
+        onResizeStart={() => handleSashResizeStart(sash)}
+        onResize={handleSashResize}
+        onResizeEnd={handleSashResizeEnd}
+        onReset={() => handleSashReset(sash)}
+      />
+    );
+  };
 
   const loadDirectory = useCallback(async (dirPath: string, isRoot = false) => {
     const w = window as any;
@@ -398,34 +521,6 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
     };
 
     const onMouseUp = () => {
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
-    };
-
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
-  };
-
-  const handleSectionSplitterMouseDown = (e: React.MouseEvent) => {
-    e.preventDefault();
-    const startY = e.clientY;
-    const measuredHeight = openEditorsListRef.current?.getBoundingClientRect().height;
-    const startHeight =
-      openEditorsHeight ??
-      (measuredHeight && measuredHeight > 0 ? measuredHeight : OPEN_EDITORS_MAX_HEIGHT);
-
-    setIsDraggingSectionSplitter(true);
-
-    const onMouseMove = (moveEvent: MouseEvent) => {
-      const nextHeight = Math.min(
-        MAX_OPEN_EDITORS_HEIGHT,
-        Math.max(MIN_OPEN_EDITORS_HEIGHT, Math.round(startHeight + (moveEvent.clientY - startY))),
-      );
-      setOpenEditorsHeight(nextHeight);
-    };
-
-    const onMouseUp = () => {
-      setIsDraggingSectionSplitter(false);
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
     };
@@ -834,10 +929,11 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                 (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
               }}
               style={{
+                ...sidebarRowStyle,
                 display: 'flex',
                 alignItems: 'center',
                 gap: '5px',
-                padding: '4px 8px',
+                padding: '0 8px',
                 paddingLeft: `${10 + depth * 14}px`,
                 cursor: 'pointer',
                 fontSize: '13px',
@@ -941,10 +1037,11 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
             }
           }}
           style={{
+            ...sidebarRowStyle,
             display: 'flex',
             alignItems: 'center',
             gap: '6px',
-            padding: '4px 8px',
+            padding: '0 8px',
             paddingLeft: `${10 + depth * 14 + 19}px`,
             cursor: 'pointer',
             fontSize: '13px',
@@ -1116,14 +1213,15 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
         </div>
       </div>
 
-      {/* Body: Open Editors (capped height + own scrollbar) + Folder Tree (fills remaining height + own scrollbar) */}
+      {/* Body: stacked collapsible sections, each scrolling inside its own height. Sashes between
+          expanded sections resize them; with a folder open the last expanded section fills the rest. */}
       <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         {/* Open Editors Section */}
-        <div style={{ flexShrink: 0, display: 'flex', flexDirection: 'column' }}>
+        <div data-testid="explorer-open-editors-section" style={panelSectionStyle('openEditors')}>
           <div
             data-testid="explorer-open-editors-header"
             onClick={() => setOpenEditorsExpanded(prev => !prev)}
-            style={sectionHeaderStyle}
+            style={{ ...sectionHeaderStyle, flexShrink: 0 }}
           >
             {openEditorsExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
             <span style={{ flexGrow: 1 }}>Open Editors</span>
@@ -1143,14 +1241,11 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
 
           {openEditorsExpanded && (
             <div
-              ref={openEditorsListRef}
+              ref={panelBodyRef('openEditors')}
               data-testid="explorer-open-editors-list"
               style={{
                 padding: '2px 0 4px',
-                height: openEditorsHeight !== null ? `${openEditorsHeight}px` : undefined,
-                maxHeight: `${openEditorsHeight ?? OPEN_EDITORS_MAX_HEIGHT}px`,
-                overflowY: 'auto',
-                overflowX: 'hidden',
+                ...panelBodyStyle('openEditors'),
               }}
             >
               {tabs.map(tab => {
@@ -1174,10 +1269,11 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                       }
                     }}
                     style={{
+                      ...sidebarRowStyle,
                       display: 'flex',
                       alignItems: 'center',
                       gap: '6px',
-                      padding: '3px 8px 3px 10px',
+                      padding: '0 8px 0 10px',
                       cursor: 'pointer',
                       fontSize: '13px',
                       backgroundColor: isActive ? activeRowBg : 'transparent',
@@ -1257,41 +1353,16 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
           )}
         </div>
 
-        {/* Horizontal Splitter between Open Editors and Folder Tree */}
-        {openEditorsExpanded && (
-          <div
-            role="separator"
-            aria-orientation="horizontal"
-            aria-label="Resize Open Editors section"
-            title="Drag to resize Open Editors height (double-click to reset)"
-            data-testid="explorer-sections-splitter"
-            onMouseDown={handleSectionSplitterMouseDown}
-            onDoubleClick={() => setOpenEditorsHeight(null)}
-            onMouseEnter={e => {
-              (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabBorder;
-            }}
-            onMouseLeave={e => {
-              if (!isDraggingSectionSplitter) {
-                (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-              }
-            }}
-            style={{
-              height: '4px',
-              flexShrink: 0,
-              cursor: 'row-resize',
-              backgroundColor: isDraggingSectionSplitter ? colors.tabBorder : colors.tabHover,
-              transition: 'background-color 0.12s ease',
-            }}
-          />
-        )}
+        {renderSashBelow('openEditors')}
 
         {/* Favorites Section */}
-        <div style={{ flexShrink: 0, display: 'flex', flexDirection: 'column' }}>
+        <div data-testid="explorer-favorites-section" style={panelSectionStyle('favorites')}>
           <div
             data-testid="explorer-favorites-header"
             onClick={() => setFavoritesExpanded(prev => !prev)}
             style={{
               ...sectionHeaderStyle,
+              flexShrink: 0,
               borderTop: openEditorsExpanded ? 'none' : `1px solid ${colors.tabHover}`,
             }}
           >
@@ -1313,13 +1384,12 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
 
           {favoritesExpanded && (
             <div
+              ref={panelBodyRef('favorites')}
               data-testid="explorer-favorites-list"
               style={{
                 padding: '2px 0 4px',
-                maxHeight: `${FAVORITES_MAX_HEIGHT}px`,
-                overflowY: 'auto',
-                overflowX: 'hidden',
                 borderBottom: `1px solid ${colors.tabHover}`,
+                ...panelBodyStyle('favorites'),
               }}
             >
               {sortedFavoriteFolders.length === 0 ? (
@@ -1360,10 +1430,11 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                         }
                       }}
                       style={{
+                        ...sidebarRowStyle,
                         display: 'flex',
                         alignItems: 'center',
                         gap: '6px',
-                        padding: '3px 8px 3px 10px',
+                        padding: '0 8px 0 10px',
                         cursor: 'pointer',
                         fontSize: '13px',
                         backgroundColor: isCurrentRoot ? activeRowBg : 'transparent',
@@ -1432,10 +1503,17 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
           )}
         </div>
 
+        {renderSashBelow('favorites')}
+
         {/* Source Control Section (hidden outside a Git repository) */}
-        {rootFolderPath && (
+        {showSourceControl && (
           <SourceControlPanel
             result={sourceControl}
+            expanded={sourceControlExpanded}
+            onToggleExpanded={toggleSourceControlExpanded}
+            sectionStyle={panelSectionStyle('sourceControl')}
+            bodyStyle={panelBodyStyle('sourceControl')}
+            bodyRef={panelBodyRef('sourceControl')}
             isLightTheme={currentTheme === 'light'}
             activeRowBg={activeRowBg}
             subtleTextColor={subtleTextColor}
@@ -1447,10 +1525,11 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
             onChanged={refreshGitStatus}
           />
         )}
+        {showSourceControl && renderSashBelow('sourceControl')}
 
         {/* Folder Tree Section */}
         {rootFolderPath ? (
-          <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+          <div data-testid="explorer-folder-section" style={panelSectionStyle('folderTree')}>
             <div
               data-testid="explorer-root-folder-header"
               title={rootFolderPath}
@@ -1520,6 +1599,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
 
             {rootSectionExpanded && (
               <div
+                ref={panelBodyRef('folderTree')}
                 role="tree"
                 aria-label={rootFolderName}
                 data-testid="explorer-tree"
@@ -1535,10 +1615,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                 }}
                 style={{
                   padding: '2px 0 8px',
-                  flex: 1,
-                  minHeight: 0,
-                  overflowY: 'auto',
-                  overflowX: 'hidden',
+                  ...panelBodyStyle('folderTree'),
                 }}
               >
                 {rootError ? (
@@ -1558,6 +1635,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
           <div
             data-testid="explorer-no-folder"
             style={{
+              flexShrink: 0,
               padding: '16px 14px',
               fontSize: '12px',
               lineHeight: 1.5,

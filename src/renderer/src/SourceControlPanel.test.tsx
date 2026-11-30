@@ -2,6 +2,7 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ThemeProvider } from './theme/ThemeContext';
+import { SIDEBAR_ROW_HEIGHT } from './sidebarPanels';
 import {
   SourceControlPanel,
   SOURCE_CONTROL_EXPANDED_KEY,
@@ -11,6 +12,9 @@ import {
   getGroupOperationPaths,
   getRepoTarget,
   getSourceControlCount,
+  isSourceControlVisible,
+  loadSourceControlExpanded,
+  saveSourceControlExpanded,
   splitRepoPath,
   type SourceControlPanelProps,
 } from './SourceControlPanel';
@@ -155,6 +159,8 @@ describe('SourceControlPanel component', () => {
     const row = screen.getByTestId('source-control-row-unstaged-src/app.ts');
     expect(row.textContent).toContain('app.ts');
     expect(row.textContent).toContain('src');
+    expect(row.style.height).toBe(`${SIDEBAR_ROW_HEIGHT}px`);
+    expect(screen.getByTestId('source-control-group-header-unstaged').style.height).toBe(`${SIDEBAR_ROW_HEIGHT}px`);
 
     expect(screen.getByTestId('source-control-branch-name').textContent).toBe('main');
     expect(screen.getByTestId('source-control-ahead-behind').textContent).toBe('↓1 ↑2');
@@ -295,5 +301,70 @@ describe('SourceControlPanel component', () => {
     renderPanel({ result: okResult({ staged: [], unstaged: many }) });
     expect(screen.getByTestId('source-control-more-unstaged').textContent).toContain('5 more');
     expect(screen.getByTestId('source-control-count').textContent).toBe(String(SOURCE_CONTROL_MAX_ROWS + 5));
+  });
+
+  it('supports a controlled expanded state without touching storage', () => {
+    const onToggleExpanded = vi.fn();
+    const { rerender } = renderPanel({ expanded: false, onToggleExpanded });
+    expect(screen.queryByTestId('source-control-body')).toBeNull();
+    fireEvent.click(screen.getByTestId('source-control-header'));
+    expect(onToggleExpanded).toHaveBeenCalledTimes(1);
+    // Still collapsed until the parent changes the prop.
+    expect(screen.queryByTestId('source-control-body')).toBeNull();
+    expect(window.localStorage.getItem(SOURCE_CONTROL_EXPANDED_KEY)).toBeNull();
+
+    rerender(
+      <ThemeProvider>
+        <SourceControlPanel
+          result={okResult()}
+          isLightTheme={false}
+          activeRowBg=""
+          subtleTextColor=""
+          headerStyle={{}}
+          onRefresh={vi.fn()}
+          onGitAction={vi.fn()}
+          onOpenFile={vi.fn()}
+          onChanged={vi.fn()}
+          expanded={true}
+          onToggleExpanded={onToggleExpanded}
+        />
+      </ThemeProvider>,
+    );
+    expect(screen.getByTestId('source-control-body')).toBeTruthy();
+  });
+
+  it('applies section / body style overrides and exposes the body element', () => {
+    const bodyRef = React.createRef<HTMLDivElement>();
+    renderPanel({
+      sectionStyle: { flex: '1 1 0px' },
+      bodyStyle: { height: '120px', maxHeight: '120px' },
+      bodyRef,
+    });
+    expect(screen.getByTestId('source-control-section').style.flex).toBe('1 1 0px');
+    const body = screen.getByTestId('source-control-body');
+    expect(body.style.height).toBe('120px');
+    expect(body.style.maxHeight).toBe('120px');
+    expect(body.style.overflowY).toBe('auto');
+    expect(bodyRef.current).toBe(body);
+  });
+});
+
+describe('Source Control visibility and persisted expanded state', () => {
+  beforeEach(() => window.localStorage.clear());
+
+  it('is visible for repositories and Git errors only', () => {
+    expect(isSourceControlVisible(okResult())).toBe(true);
+    expect(isSourceControlVisible({ ok: false, reason: 'error', error: 'boom' })).toBe(true);
+    expect(isSourceControlVisible({ ok: false, reason: 'not-a-repo', error: 'Not a Git repository.' })).toBe(false);
+    expect(isSourceControlVisible(null)).toBe(false);
+  });
+
+  it('defaults to expanded and round-trips through localStorage', () => {
+    expect(loadSourceControlExpanded()).toBe(true);
+    saveSourceControlExpanded(false);
+    expect(window.localStorage.getItem(SOURCE_CONTROL_EXPANDED_KEY)).toBe('false');
+    expect(loadSourceControlExpanded()).toBe(false);
+    saveSourceControlExpanded(true);
+    expect(loadSourceControlExpanded()).toBe(true);
   });
 });

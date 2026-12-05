@@ -313,6 +313,7 @@ const MarkdownPreviewWindow: React.FC<MarkdownPreviewWindowProps> = ({
     wholeWord: false,
     regex: false,
   });
+  const [debouncedFindQuery, setDebouncedFindQuery] = useState('');
   const [findResult, setFindResult] = useState<PreviewFindResult>(EMPTY_FIND_RESULT);
   const [activeMatch, setActiveMatch] = useState(-1);
   const [showAllMatches, setShowAllMatches] = useState(false);
@@ -348,9 +349,19 @@ const MarkdownPreviewWindow: React.FC<MarkdownPreviewWindowProps> = ({
   };
 
   /** Re-runs the search; `reset` jumps back to the first match (new query or options). */
+  // Debounce typing so large documents are not re-searched on every keystroke.
+  useEffect(() => {
+    if (!findQuery) {
+      setDebouncedFindQuery('');
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedFindQuery(findQuery), 250);
+    return () => clearTimeout(timer);
+  }, [findQuery]);
+
   const runFind = (reset: boolean, scroll: boolean) => {
     findEngineRef.current ??= createPreviewFindEngine(document);
-    if (!findOpen || !findQuery || isUnsupported) {
+    if (!findOpen || !debouncedFindQuery || isUnsupported) {
       findEngineRef.current.clear();
       postToHtmlPreview({ type: PREVIEW_FIND_COMMAND_MESSAGE, action: 'clear' });
       pendingHtmlFind.current = null;
@@ -365,14 +376,14 @@ const MarkdownPreviewWindow: React.FC<MarkdownPreviewWindowProps> = ({
         type: PREVIEW_FIND_COMMAND_MESSAGE,
         action: 'search',
         requestId,
-        query: findQuery,
+        query: debouncedFindQuery,
         options: findOptions,
       });
       return;
     }
     const result = findEngineRef.current.search(
       contentRef.current,
-      findQuery,
+      debouncedFindQuery,
       findOptions,
       '[data-mermaid-block]',
     );
@@ -386,12 +397,12 @@ const MarkdownPreviewWindow: React.FC<MarkdownPreviewWindowProps> = ({
   // Re-search when the query/options change, and after every Markdown re-render
   // (HTML previews are re-searched from the iframe's load event instead).
   useLayoutEffect(() => {
-    const key = JSON.stringify([findOpen, findQuery, findOptions]);
+    const key = JSON.stringify([findOpen, debouncedFindQuery, findOptions]);
     const queryChanged = key !== lastFindKey.current;
     lastFindKey.current = key;
     if (!queryChanged && isHtml) return;
     runFindRef.current(queryChanged, queryChanged);
-  }, [findOpen, findQuery, findOptions, renderedHtml, isHtml, isUnsupported]);
+  }, [findOpen, debouncedFindQuery, findOptions, renderedHtml, isHtml, isUnsupported]);
 
   const openFind = () => {
     const active = document.activeElement;

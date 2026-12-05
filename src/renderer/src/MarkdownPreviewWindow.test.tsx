@@ -11,6 +11,13 @@ vi.mock('./mermaidRenderer', async importOriginal => ({
   getCachedMermaidResult: vi.fn(() => undefined),
 }));
 
+async function typeFind(value: string) {
+  fireEvent.change(screen.getByTestId('preview-find-input'), { target: { value } });
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 300));
+  });
+}
+
 describe('MarkdownPreviewWindow', () => {
   let updateCallback: ((payload: MarkdownPreviewPayload) => void) | undefined;
   let api: any;
@@ -482,7 +489,7 @@ describe('MarkdownPreviewWindow', () => {
       const input = screen.getByTestId('preview-find-input');
       expect(document.activeElement).toBe(input);
 
-      fireEvent.change(input, { target: { value: 'apple' } });
+      await typeFind('apple');
       expect(marks()).toHaveLength(3);
       expect(screen.getByTestId('preview-find-count').textContent).toBe('1 of 3');
       expect(activeText()).toBe('Apple');
@@ -508,7 +515,7 @@ describe('MarkdownPreviewWindow', () => {
     it('lists every match in the Find All popup and jumps to a clicked one', async () => {
       await renderPreview(markdown);
       fireEvent.click(screen.getByTestId('markdown-preview-find-toggle'));
-      fireEvent.change(screen.getByTestId('preview-find-input'), { target: { value: 'apple' } });
+      await typeFind('apple');
 
       fireEvent.click(screen.getByTestId('preview-find-all'));
       const items = screen.getAllByTestId('preview-find-all-item');
@@ -529,7 +536,7 @@ describe('MarkdownPreviewWindow', () => {
     it('re-applies highlights when the live content changes', async () => {
       await renderPreview(markdown);
       fireEvent.keyDown(window, { key: 'f', metaKey: true });
-      fireEvent.change(screen.getByTestId('preview-find-input'), { target: { value: 'apple' } });
+      await typeFind('apple');
       expect(marks()).toHaveLength(3);
 
       act(() => {
@@ -551,7 +558,7 @@ describe('MarkdownPreviewWindow', () => {
       expect(screen.getByTestId('preview-find-bar')).toBeTruthy();
 
       fireEvent.click(screen.getByTestId('preview-find-option-regex'));
-      fireEvent.change(screen.getByTestId('preview-find-input'), { target: { value: '(' } });
+      await typeFind('(');
       expect(screen.getByTestId('preview-find-count').textContent).toBe('Invalid regex');
       expect(marks()).toHaveLength(0);
     });
@@ -568,7 +575,7 @@ describe('MarkdownPreviewWindow', () => {
       const post = vi.spyOn(iframe.contentWindow!, 'postMessage');
 
       fireEvent.keyDown(window, { key: 'f', ctrlKey: true });
-      fireEvent.change(screen.getByTestId('preview-find-input'), { target: { value: 'hello' } });
+      await typeFind('hello');
       const search = post.mock.calls.map(c => c[0] as any).find(m => m.action === 'search' && m.query === 'hello');
       expect(search).toMatchObject({ type: 'awapi-preview-find', options: { matchCase: false } });
 

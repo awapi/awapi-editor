@@ -81,14 +81,14 @@ export function createPreviewFindEngine(doc: Document): PreviewFindEngine {
   }
 
   function clear(): void {
-    const parents: Node[] = [];
+    const parents = new Set<Node>();
     for (const group of groups) {
       for (const mark of group) {
         const parent = mark.parentNode;
         if (!parent) continue;
         while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
         parent.removeChild(mark);
-        if (parents.indexOf(parent) < 0) parents.push(parent);
+        parents.add(parent);
       }
     }
     for (const parent of parents) parent.normalize();

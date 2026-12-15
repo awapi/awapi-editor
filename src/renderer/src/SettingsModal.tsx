@@ -2,6 +2,21 @@ import React, { useState, useEffect } from 'react';
 import { useTheme } from './theme/ThemeContext';
 import type { ThemeType, ThemeColors } from './theme/ThemeContext';
 import type { TerminalChoice, TerminalChoices, TerminalPreference } from '../../shared/terminal';
+import {
+  DEFAULT_EDITOR_PREFERENCES,
+  EDITOR_FONT_SIZE_MAX,
+  EDITOR_FONT_SIZE_MIN,
+  EDITOR_TAB_SIZE_MAX,
+  EDITOR_TAB_SIZE_MIN,
+  mergeEditorPreferences,
+  normalizeEditorPreferences,
+  validateFontFamilyInput,
+  validateFontSizeInput,
+  validateTabSizeInput,
+  type EditorLineNumbersMode,
+  type EditorPreferences,
+  type EditorWhitespaceMode,
+} from '../../shared/editorPreferences';
 import { detectConsoleFonts, notifyTerminalFontChanged } from './terminalFonts';
 
 const CUSTOM_OPTION = '__custom__';
@@ -110,7 +125,7 @@ function customShellPlaceholder(platform: string): string {
   return 'Shell command or path, e.g. /opt/homebrew/bin/nu';
 }
 
-export type SettingsTabId = 'general' | 'appearance' | 'terminal';
+export type SettingsTabId = 'general' | 'editor' | 'appearance' | 'terminal';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -129,6 +144,14 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, initialT
   const [integratedShell, setIntegratedShell] = useState<TerminalPreference>(null);
   const [terminalFont, setTerminalFont] = useState<string | null>(null);
   const [consoleFonts, setConsoleFonts] = useState<string[]>([]);
+  const [editorPrefs, setEditorPrefs] = useState<EditorPreferences>(() => ({ ...DEFAULT_EDITOR_PREFERENCES }));
+  const [fontSizeInput, setFontSizeInput] = useState<string>(String(DEFAULT_EDITOR_PREFERENCES.fontSize));
+  const [fontSizeError, setFontSizeError] = useState<string | null>(null);
+  const [tabSizeInput, setTabSizeInput] = useState<string>(String(DEFAULT_EDITOR_PREFERENCES.tabSize));
+  const [tabSizeError, setTabSizeError] = useState<string | null>(null);
+  const [fontFamilyCustomMode, setFontFamilyCustomMode] = useState<boolean>(false);
+  const [fontFamilyCustomInput, setFontFamilyCustomInput] = useState<string>('');
+  const [fontFamilyError, setFontFamilyError] = useState<string | null>(null);
   const [contextMenuSupported, setContextMenuSupported] = useState(false);
   const [contextMenuEnabled, setContextMenuEnabled] = useState(false);
   const [contextMenuBusy, setContextMenuBusy] = useState(false);
@@ -148,12 +171,17 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, initialT
     setLoading(true);
     setContextMenuError(null);
     setCliCommandError(null);
+    setFontSizeError(null);
+    setTabSizeError(null);
+    setFontFamilyError(null);
+    let cancelled = false;
     Promise.all([
       w.electronAPI.loadSettings() as Promise<{
         sessionDir: string | null;
         externalTerminal?: TerminalPreference;
         integratedShell?: TerminalPreference;
         terminalFont?: string | null;
+        editorPreferences?: Partial<EditorPreferences>;
       }>,
       w.electronAPI.getDefaultSessionDir() as Promise<string>,
       (w.electronAPI.getTerminalChoices?.() as Promise<TerminalChoices> | undefined)?.catch(() => null) ?? null,
@@ -167,6 +195,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, initialT
           | undefined
       )?.catch(() => null) ?? null,
     ]).then(([settings, defDir, choices, fonts, ctxMenu, cliStatus]) => {
+      if (cancelled) return;
       setSessionDir(settings.sessionDir);
       setExternalTerminal(settings.externalTerminal ?? null);
       setIntegratedShell(settings.integratedShell ?? null);
@@ -174,13 +203,38 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, initialT
       setDefaultDir(defDir);
       setTerminalChoices(choices);
       setConsoleFonts(fonts);
+      const loadedEditorPrefs = normalizeEditorPreferences(settings.editorPreferences);
+      setEditorPrefs(loadedEditorPrefs);
+      setFontSizeInput(String(loadedEditorPrefs.fontSize));
+      setTabSizeInput(String(loadedEditorPrefs.tabSize));
+      const isCustomFont = Boolean(loadedEditorPrefs.fontFamily && !fonts.includes(loadedEditorPrefs.fontFamily));
+      setFontFamilyCustomMode(isCustomFont);
+      setFontFamilyCustomInput(loadedEditorPrefs.fontFamily ?? '');
       setContextMenuSupported(Boolean(ctxMenu?.supported));
       setContextMenuEnabled(Boolean(ctxMenu?.enabled));
       setCliCommandSupported(Boolean(cliStatus?.supported));
       setCliCommandEnabled(Boolean(cliStatus?.enabled));
       setCliCommandPath(cliStatus?.commandPath ?? null);
       setLoading(false);
-    }).catch(() => setLoading(false));
+    }).catch(() => {
+      if (!cancelled) setLoading(false);
+    });
+
+    const unsubscribe =
+      typeof w.electronAPI.onEditorPreferencesChanged === 'function'
+        ? w.electronAPI.onEditorPreferencesChanged((next: EditorPreferences) => {
+            if (cancelled) return;
+            const normalized = normalizeEditorPreferences(next);
+            setEditorPrefs(normalized);
+            setFontSizeInput(String(normalized.fontSize));
+            setTabSizeInput(String(normalized.tabSize));
+          })
+        : undefined;
+
+    return () => {
+      cancelled = true;
+      if (typeof unsubscribe === 'function') unsubscribe();
+    };
   }, [isOpen, initialTab]);
 
   if (!isOpen) return null;
@@ -224,6 +278,87 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, initialT
     notifyTerminalFontChanged(value);
     await w.electronAPI?.saveSettings({ terminalFont: value });
   };
+
+  const commitEditorPrefsPatch = async (patch: Partial<EditorPreferences>) => {
+    const next = mergeEditorPreferences(editorPrefs, patch);
+    setEditorPrefs(next);
+    if (typeof w.electronAPI?.setEditorPreferences === 'function') {
+      const saved = await w.electronAPI.setEditorPreferences(patch);
+      if (saved) setEditorPrefs(normalizeEditorPreferences(saved));
+    } else if (typeof w.electronAPI?.saveSettings === 'function') {
+      await w.electronAPI.saveSettings({ editorPreferences: next });
+    }
+  };
+
+  const handleEditorFontSizeChange = (raw: string) => {
+    setFontSizeInput(raw);
+    const result = validateFontSizeInput(raw);
+    if (!result.ok) {
+      setFontSizeError(result.error);
+      return;
+    }
+    setFontSizeError(null);
+    void commitEditorPrefsPatch({ fontSize: result.value });
+  };
+
+  const handleEditorTabSizeChange = (raw: string) => {
+    setTabSizeInput(raw);
+    const result = validateTabSizeInput(raw);
+    if (!result.ok) {
+      setTabSizeError(result.error);
+      return;
+    }
+    setTabSizeError(null);
+    void commitEditorPrefsPatch({ tabSize: result.value });
+  };
+
+  const handleEditorFontFamilySelect = (selected: string) => {
+    if (selected === CUSTOM_OPTION) {
+      setFontFamilyCustomMode(true);
+      setFontFamilyCustomInput(editorPrefs.fontFamily ?? '');
+      setFontFamilyError(null);
+      return;
+    }
+    setFontFamilyCustomMode(false);
+    setFontFamilyError(null);
+    const nextFont = selected || null;
+    setFontFamilyCustomInput(nextFont ?? '');
+    void commitEditorPrefsPatch({ fontFamily: nextFont });
+  };
+
+  const commitCustomEditorFontFamily = (raw: string) => {
+    const result = validateFontFamilyInput(raw);
+    if (!result.ok) {
+      setFontFamilyError(result.error);
+      return;
+    }
+    setFontFamilyError(null);
+    if (result.value !== editorPrefs.fontFamily) {
+      void commitEditorPrefsPatch({ fontFamily: result.value });
+    }
+  };
+
+  const handleResetEditorPrefs = async () => {
+    const defaults: EditorPreferences = { ...DEFAULT_EDITOR_PREFERENCES };
+    setEditorPrefs(defaults);
+    setFontSizeInput(String(defaults.fontSize));
+    setTabSizeInput(String(defaults.tabSize));
+    setFontSizeError(null);
+    setTabSizeError(null);
+    setFontFamilyError(null);
+    setFontFamilyCustomMode(false);
+    setFontFamilyCustomInput('');
+    if (typeof w.electronAPI?.resetEditorPreferences === 'function') {
+      const saved = await w.electronAPI.resetEditorPreferences();
+      if (saved) setEditorPrefs(normalizeEditorPreferences(saved));
+    } else if (typeof w.electronAPI?.saveSettings === 'function') {
+      await w.electronAPI.saveSettings({ editorPreferences: defaults });
+    }
+  };
+
+  const editorFontSelectValue = fontFamilyCustomMode
+    ? CUSTOM_OPTION
+    : editorPrefs.fontFamily ?? '';
 
   const fontOptions =
     terminalFont && !consoleFonts.includes(terminalFont)
@@ -371,6 +506,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, initialT
 
   const tabs: { id: SettingsTabId; label: string }[] = [
     { id: 'general', label: 'General' },
+    { id: 'editor', label: 'Editor' },
     { id: 'appearance', label: 'Appearance' },
     ...(terminalChoices ? [{ id: 'terminal' as const, label: 'Terminal' }] : []),
   ];
@@ -548,6 +684,254 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, initialT
                     )}
                   </div>
                 )}
+              </div>
+            )}
+
+            {/* Editor Tab */}
+            {resolvedActiveTab === 'editor' && (
+              <div
+                role="tabpanel"
+                id="settings-panel-editor"
+                aria-labelledby="settings-tab-editor"
+                data-testid="settings-editor-section"
+              >
+                <div style={groupCardStyle} data-testid="settings-group-editor-font">
+                  <div style={labelStyle}>Font</div>
+                  <div style={{ marginBottom: '12px' }}>
+                    <label
+                      htmlFor="settings-editor-font-family-select"
+                      style={{ display: 'block', fontSize: '13px', marginBottom: '4px' }}
+                    >
+                      Font family
+                    </label>
+                    <select
+                      id="settings-editor-font-family-select"
+                      data-testid="settings-editor-font-family-select"
+                      value={editorFontSelectValue}
+                      onChange={e => handleEditorFontFamilySelect(e.target.value)}
+                      style={inputInCardStyle}
+                    >
+                      <option value="">Default</option>
+                      {consoleFonts.map(font => (
+                        <option key={font} value={font}>
+                          {font}
+                        </option>
+                      ))}
+                      <option value={CUSTOM_OPTION}>Custom…</option>
+                    </select>
+                    {fontFamilyCustomMode && (
+                      <input
+                        data-testid="settings-editor-font-family-custom"
+                        type="text"
+                        value={fontFamilyCustomInput}
+                        placeholder="e.g. JetBrains Mono, Consolas, monospace"
+                        onChange={e => {
+                          setFontFamilyCustomInput(e.target.value);
+                          if (fontFamilyError && validateFontFamilyInput(e.target.value).ok) {
+                            setFontFamilyError(null);
+                          }
+                        }}
+                        onBlur={e => commitCustomEditorFontFamily(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') commitCustomEditorFontFamily(fontFamilyCustomInput);
+                        }}
+                        style={{ ...inputInCardStyle, marginTop: '6px', fontFamily: 'monospace', fontSize: '12px' }}
+                      />
+                    )}
+                    {fontFamilyError && (
+                      <p
+                        data-testid="settings-editor-font-family-error"
+                        style={{ fontSize: '12px', color: '#f87171', margin: '4px 0 0' }}
+                      >
+                        {fontFamilyError}
+                      </p>
+                    )}
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="settings-editor-font-size"
+                      style={{ display: 'block', fontSize: '13px', marginBottom: '4px' }}
+                    >
+                      Font size (px)
+                    </label>
+                    <input
+                      id="settings-editor-font-size"
+                      data-testid="settings-editor-font-size"
+                      type="number"
+                      min={EDITOR_FONT_SIZE_MIN}
+                      max={EDITOR_FONT_SIZE_MAX}
+                      step={1}
+                      value={fontSizeInput}
+                      onChange={e => handleEditorFontSizeChange(e.target.value)}
+                      style={{ ...inputInCardStyle, width: '110px' }}
+                    />
+                    {fontSizeError && (
+                      <p
+                        data-testid="settings-editor-font-size-error"
+                        style={{ fontSize: '12px', color: '#f87171', margin: '4px 0 0' }}
+                      >
+                        {fontSizeError}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div style={groupCardStyle} data-testid="settings-group-editor-indentation">
+                  <div style={labelStyle}>Indentation</div>
+                  <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
+                    <div style={{ flex: '0 0 120px' }}>
+                      <label
+                        htmlFor="settings-editor-tab-size"
+                        style={{ display: 'block', fontSize: '13px', marginBottom: '4px' }}
+                      >
+                        Tab width
+                      </label>
+                      <input
+                        id="settings-editor-tab-size"
+                        data-testid="settings-editor-tab-size"
+                        type="number"
+                        min={EDITOR_TAB_SIZE_MIN}
+                        max={EDITOR_TAB_SIZE_MAX}
+                        step={1}
+                        value={tabSizeInput}
+                        onChange={e => handleEditorTabSizeChange(e.target.value)}
+                        style={inputInCardStyle}
+                      />
+                    </div>
+                    <div style={{ flex: '1 1 160px' }}>
+                      <label
+                        htmlFor="settings-editor-insert-spaces"
+                        style={{ display: 'block', fontSize: '13px', marginBottom: '4px' }}
+                      >
+                        Indent using
+                      </label>
+                      <select
+                        id="settings-editor-insert-spaces"
+                        data-testid="settings-editor-insert-spaces"
+                        value={editorPrefs.insertSpaces ? 'spaces' : 'tabs'}
+                        onChange={e => void commitEditorPrefsPatch({ insertSpaces: e.target.value === 'spaces' })}
+                        style={inputInCardStyle}
+                      >
+                        <option value="spaces">Spaces</option>
+                        <option value="tabs">Tabs</option>
+                      </select>
+                    </div>
+                  </div>
+                  {tabSizeError && (
+                    <p
+                      data-testid="settings-editor-tab-size-error"
+                      style={{ fontSize: '12px', color: '#f87171', margin: '6px 0 0' }}
+                    >
+                      {tabSizeError}
+                    </p>
+                  )}
+                </div>
+
+                <div style={groupCardStyle} data-testid="settings-group-editor-display">
+                  <div style={labelStyle}>Display</div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '12px' }}>
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        fontSize: '13px',
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        data-testid="settings-editor-word-wrap"
+                        checked={editorPrefs.wordWrap}
+                        onChange={e => void commitEditorPrefsPatch({ wordWrap: e.target.checked })}
+                      />
+                      <span>Word wrap</span>
+                    </label>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
+                    <div style={{ flex: '1 1 160px' }}>
+                      <label
+                        htmlFor="settings-editor-minimap"
+                        style={{ display: 'block', fontSize: '13px', marginBottom: '4px' }}
+                      >
+                        Minimap
+                      </label>
+                      <select
+                        id="settings-editor-minimap"
+                        data-testid="settings-editor-minimap"
+                        value={editorPrefs.minimap === null ? 'default' : editorPrefs.minimap ? 'on' : 'off'}
+                        onChange={e => {
+                          const val = e.target.value;
+                          const minimap = val === 'default' ? null : val === 'on';
+                          void commitEditorPrefsPatch({ minimap });
+                        }}
+                        style={inputInCardStyle}
+                      >
+                        <option value="default">Default (single &amp; pop-out)</option>
+                        <option value="on">On (normal, split &amp; pop-out)</option>
+                        <option value="off">Off</option>
+                      </select>
+                    </div>
+                    <div style={{ flex: '1 1 160px' }}>
+                      <label
+                        htmlFor="settings-editor-line-numbers"
+                        style={{ display: 'block', fontSize: '13px', marginBottom: '4px' }}
+                      >
+                        Line numbers
+                      </label>
+                      <select
+                        id="settings-editor-line-numbers"
+                        data-testid="settings-editor-line-numbers"
+                        value={editorPrefs.lineNumbers}
+                        onChange={e =>
+                          void commitEditorPrefsPatch({ lineNumbers: e.target.value as EditorLineNumbersMode })
+                        }
+                        style={inputInCardStyle}
+                      >
+                        <option value="on">On</option>
+                        <option value="off">Off</option>
+                        <option value="relative">Relative</option>
+                      </select>
+                    </div>
+                    <div style={{ flex: '1 1 160px' }}>
+                      <label
+                        htmlFor="settings-editor-render-whitespace"
+                        style={{ display: 'block', fontSize: '13px', marginBottom: '4px' }}
+                      >
+                        Render whitespace
+                      </label>
+                      <select
+                        id="settings-editor-render-whitespace"
+                        data-testid="settings-editor-render-whitespace"
+                        value={editorPrefs.renderWhitespace}
+                        onChange={e =>
+                          void commitEditorPrefsPatch({ renderWhitespace: e.target.value as EditorWhitespaceMode })
+                        }
+                        style={inputInCardStyle}
+                      >
+                        <option value="none">None</option>
+                        <option value="boundary">Boundary</option>
+                        <option value="selection">Selection</option>
+                        <option value="trailing">Trailing</option>
+                        <option value="all">All</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    data-testid="settings-editor-reset-btn"
+                    style={btnStyle()}
+                    onClick={() => void handleResetEditorPrefs()}
+                  >
+                    Reset to Defaults
+                  </button>
+                </div>
               </div>
             )}
 

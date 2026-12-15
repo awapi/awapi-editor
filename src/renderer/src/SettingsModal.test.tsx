@@ -448,4 +448,157 @@ describe('SettingsModal', () => {
       expect(checkbox.checked).toBe(false);
     });
   });
+
+  describe('Editor preferences tab (UX-01)', () => {
+    let storedEditorPrefs: Record<string, unknown>;
+
+    beforeEach(() => {
+      storedEditorPrefs = {
+        fontFamily: null,
+        fontSize: 14,
+        tabSize: 4,
+        insertSpaces: true,
+        wordWrap: true,
+        minimap: null,
+        lineNumbers: 'on',
+        renderWhitespace: 'none',
+      };
+      mockElectronAPI.setEditorPreferences = vi.fn().mockImplementation(async (patch: Record<string, unknown>) => {
+        storedEditorPrefs = { ...storedEditorPrefs, ...patch };
+        return storedEditorPrefs;
+      });
+      mockElectronAPI.resetEditorPreferences = vi.fn().mockImplementation(async () => {
+        storedEditorPrefs = {
+          fontFamily: null,
+          fontSize: 14,
+          tabSize: 4,
+          insertSpaces: true,
+          wordWrap: true,
+          minimap: null,
+          lineNumbers: 'on',
+          renderWhitespace: 'none',
+        };
+        return storedEditorPrefs;
+      });
+    });
+
+    it('renders loaded editor preferences and saves valid control changes', async () => {
+      storedEditorPrefs = {
+        fontFamily: 'Consolas',
+        fontSize: 16,
+        tabSize: 2,
+        insertSpaces: false,
+        wordWrap: false,
+        minimap: false,
+        lineNumbers: 'relative',
+        renderWhitespace: 'trailing',
+      };
+      mockElectronAPI.loadSettings.mockResolvedValue({
+        sessionDir: null,
+        editorPreferences: { ...storedEditorPrefs },
+      });
+
+      renderModal(true);
+      await waitFor(() => screen.getByTestId('settings-tab-editor'));
+      fireEvent.click(screen.getByTestId('settings-tab-editor'));
+
+      expect((screen.getByTestId('settings-editor-font-family-select') as HTMLSelectElement).value).toBe('Consolas');
+      expect((screen.getByTestId('settings-editor-font-size') as HTMLInputElement).value).toBe('16');
+      expect((screen.getByTestId('settings-editor-tab-size') as HTMLInputElement).value).toBe('2');
+      expect((screen.getByTestId('settings-editor-insert-spaces') as HTMLSelectElement).value).toBe('tabs');
+      expect((screen.getByTestId('settings-editor-word-wrap') as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByTestId('settings-editor-minimap') as HTMLSelectElement).value).toBe('off');
+      expect((screen.getByTestId('settings-editor-line-numbers') as HTMLSelectElement).value).toBe('relative');
+      expect((screen.getByTestId('settings-editor-render-whitespace') as HTMLSelectElement).value).toBe('trailing');
+
+      fireEvent.change(screen.getByTestId('settings-editor-font-size'), { target: { value: '18' } });
+      await waitFor(() => expect(mockElectronAPI.setEditorPreferences).toHaveBeenCalledWith({ fontSize: 18 }));
+
+      fireEvent.change(screen.getByTestId('settings-editor-tab-size'), { target: { value: '4' } });
+      await waitFor(() => expect(mockElectronAPI.setEditorPreferences).toHaveBeenCalledWith({ tabSize: 4 }));
+
+      fireEvent.change(screen.getByTestId('settings-editor-insert-spaces'), { target: { value: 'spaces' } });
+      await waitFor(() => expect(mockElectronAPI.setEditorPreferences).toHaveBeenCalledWith({ insertSpaces: true }));
+
+      fireEvent.click(screen.getByTestId('settings-editor-word-wrap'));
+      await waitFor(() => expect(mockElectronAPI.setEditorPreferences).toHaveBeenCalledWith({ wordWrap: true }));
+
+      fireEvent.change(screen.getByTestId('settings-editor-minimap'), { target: { value: 'on' } });
+      await waitFor(() => expect(mockElectronAPI.setEditorPreferences).toHaveBeenCalledWith({ minimap: true }));
+
+      fireEvent.change(screen.getByTestId('settings-editor-minimap'), { target: { value: 'default' } });
+      await waitFor(() => expect(mockElectronAPI.setEditorPreferences).toHaveBeenCalledWith({ minimap: null }));
+
+      fireEvent.change(screen.getByTestId('settings-editor-line-numbers'), { target: { value: 'off' } });
+      await waitFor(() => expect(mockElectronAPI.setEditorPreferences).toHaveBeenCalledWith({ lineNumbers: 'off' }));
+
+      fireEvent.change(screen.getByTestId('settings-editor-render-whitespace'), { target: { value: 'all' } });
+      await waitFor(() =>
+        expect(mockElectronAPI.setEditorPreferences).toHaveBeenCalledWith({ renderWhitespace: 'all' }),
+      );
+    });
+
+    it('shows inline validation errors and does not save invalid font size, tab width, or custom font family', async () => {
+      renderModal(true);
+      await waitFor(() => screen.getByTestId('settings-tab-editor'));
+      fireEvent.click(screen.getByTestId('settings-tab-editor'));
+
+      fireEvent.change(screen.getByTestId('settings-editor-font-size'), { target: { value: '99' } });
+      expect(screen.getByTestId('settings-editor-font-size-error')).toBeDefined();
+      expect(mockElectronAPI.setEditorPreferences).not.toHaveBeenCalled();
+
+      fireEvent.change(screen.getByTestId('settings-editor-tab-size'), { target: { value: '0' } });
+      expect(screen.getByTestId('settings-editor-tab-size-error')).toBeDefined();
+      expect(mockElectronAPI.setEditorPreferences).not.toHaveBeenCalled();
+
+      fireEvent.change(screen.getByTestId('settings-editor-font-family-select'), { target: { value: '__custom__' } });
+      const customInput = screen.getByTestId('settings-editor-font-family-custom');
+      fireEvent.change(customInput, { target: { value: 'Fira; color: red' } });
+      fireEvent.blur(customInput);
+      expect(screen.getByTestId('settings-editor-font-family-error')).toBeDefined();
+      expect(mockElectronAPI.setEditorPreferences).not.toHaveBeenCalled();
+
+      fireEvent.change(customInput, { target: { value: 'Fira Code,' } });
+      fireEvent.blur(customInput);
+      expect(screen.getByTestId('settings-editor-font-family-error')).toBeDefined();
+      expect(mockElectronAPI.setEditorPreferences).not.toHaveBeenCalled();
+    });
+
+    it('resets all editor preferences to defaults and clears validation errors', async () => {
+      mockElectronAPI.loadSettings.mockResolvedValue({
+        sessionDir: null,
+        editorPreferences: {
+          fontFamily: 'Custom Font',
+          fontSize: 20,
+          tabSize: 2,
+          insertSpaces: false,
+          wordWrap: false,
+          minimap: false,
+          lineNumbers: 'off',
+          renderWhitespace: 'all',
+        },
+      });
+
+      renderModal(true);
+      await waitFor(() => screen.getByTestId('settings-tab-editor'));
+      fireEvent.click(screen.getByTestId('settings-tab-editor'));
+
+      // Introduce an invalid draft first to verify Reset clears errors too.
+      fireEvent.change(screen.getByTestId('settings-editor-font-size'), { target: { value: '2' } });
+      expect(screen.getByTestId('settings-editor-font-size-error')).toBeDefined();
+
+      fireEvent.click(screen.getByTestId('settings-editor-reset-btn'));
+      await waitFor(() => expect(mockElectronAPI.resetEditorPreferences).toHaveBeenCalledOnce());
+
+      expect(screen.queryByTestId('settings-editor-font-size-error')).toBeNull();
+      expect((screen.getByTestId('settings-editor-font-size') as HTMLInputElement).value).toBe('14');
+      expect((screen.getByTestId('settings-editor-tab-size') as HTMLInputElement).value).toBe('4');
+      expect((screen.getByTestId('settings-editor-insert-spaces') as HTMLSelectElement).value).toBe('spaces');
+      expect((screen.getByTestId('settings-editor-word-wrap') as HTMLInputElement).checked).toBe(true);
+      expect((screen.getByTestId('settings-editor-minimap') as HTMLSelectElement).value).toBe('default');
+      expect((screen.getByTestId('settings-editor-line-numbers') as HTMLSelectElement).value).toBe('on');
+      expect((screen.getByTestId('settings-editor-render-whitespace') as HTMLSelectElement).value).toBe('none');
+      expect((screen.getByTestId('settings-editor-font-family-select') as HTMLSelectElement).value).toBe('');
+    });
+  });
 });

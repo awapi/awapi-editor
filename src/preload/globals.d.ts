@@ -1,4 +1,5 @@
 import type { EncodingKind } from '../shared/encodings';
+import type { EditorPreferences } from '../shared/editorPreferences';
 import type { SidebarPanelId, SidebarPanelVisibility } from '../shared/sidebarPanels';
 import type {
   PtyCreateOptions,
@@ -114,6 +115,8 @@ declare global {
         favoriteFolders?: string[];
         /** Left sidebar panel visibility (View → Panels). Missing entries = visible. */
         sidebarPanels?: Partial<SidebarPanelVisibility>;
+        /** Editor preferences (font, indentation, wrap, minimap, line numbers, whitespace). */
+        editorPreferences?: EditorPreferences;
       }>;
       /** Merges the given fields into the stored settings. */
       saveSettings: (settings: {
@@ -127,7 +130,15 @@ declare global {
         favoriteFolders?: string[];
         /** Left sidebar panel visibility (View → Panels). Missing entries = visible. */
         sidebarPanels?: Partial<SidebarPanelVisibility>;
+        /** Editor preferences (font, indentation, wrap, minimap, line numbers, whitespace). */
+        editorPreferences?: Partial<EditorPreferences>;
       }) => Promise<boolean>;
+      /** Validates, persists, and broadcasts a partial editor preferences update to all windows. */
+      setEditorPreferences: (patch: Partial<EditorPreferences>) => Promise<EditorPreferences>;
+      /** Resets editor preferences to defaults, persists, and broadcasts to all windows. */
+      resetEditorPreferences: () => Promise<EditorPreferences>;
+      /** Subscribes to live editor preference broadcasts from main. Returns an unsubscribe function. */
+      onEditorPreferencesChanged: (callback: (prefs: EditorPreferences) => void) => () => void;
       applyNativeTheme: (theme: string) => Promise<void>;
       getDefaultSessionDir: () => Promise<string>;
       openDirDialog: () => Promise<string | null>;

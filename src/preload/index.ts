@@ -15,6 +15,7 @@ import type {
 } from '../shared/git';
 import type { GitDialogRequest, GitDialogResult } from '../shared/gitDialog';
 import type { SidebarPanelId, SidebarPanelVisibility } from '../shared/sidebarPanels';
+import type { EditorPreferences } from '../shared/editorPreferences';
 
 /** Payload describing one editor tab rendered in a Markdown / HTML preview window. */
 interface MarkdownPreviewPayload {
@@ -57,6 +58,20 @@ export const electronAPI = {
 
   loadSettings: () => ipcRenderer.invoke('settings:load'),
   saveSettings: (settings: unknown) => ipcRenderer.invoke('settings:save', settings),
+  /** Validates, persists, and broadcasts a partial editor preferences update across all windows. */
+  setEditorPreferences: (patch: Partial<EditorPreferences>) =>
+    ipcRenderer.invoke('settings:setEditorPreferences', patch) as Promise<EditorPreferences>,
+  /** Resets editor preferences to defaults, persists, and broadcasts across all windows. */
+  resetEditorPreferences: () =>
+    ipcRenderer.invoke('settings:resetEditorPreferences') as Promise<EditorPreferences>,
+  /** Subscribes to live editor preference updates broadcast from main. Returns an unsubscribe function. */
+  onEditorPreferencesChanged: (callback: (prefs: EditorPreferences) => void) => {
+    const listener = (_: unknown, prefs: EditorPreferences) => callback(prefs);
+    ipcRenderer.on('settings:editorPreferencesChanged', listener);
+    return () => {
+      ipcRenderer.removeListener('settings:editorPreferencesChanged', listener);
+    };
+  },
   applyNativeTheme: (theme: string) => ipcRenderer.invoke('theme:applyNative', theme),
   getDefaultSessionDir: () => ipcRenderer.invoke('settings:getDefaultDir'),
   openDirDialog: () => ipcRenderer.invoke('settings:openDirDialog'),

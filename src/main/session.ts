@@ -3,6 +3,10 @@ import { dirname, join } from 'path';
 import * as fs from 'fs';
 import type { EncodingKind } from '../shared/encodings';
 import type { SidebarPanelVisibility } from '../shared/sidebarPanels';
+import {
+  normalizeEditorPreferences,
+  type EditorPreferences,
+} from '../shared/editorPreferences';
 
 /** Line-ending kinds supported by the editor. */
 type EolKind = 'LF' | 'CRLF';
@@ -32,6 +36,8 @@ export interface AppSettings {
   favoriteFolders?: string[];
   /** Visible (true) / hidden (false) left sidebar panels (View → Panels). Missing = visible. */
   sidebarPanels?: Partial<SidebarPanelVisibility>;
+  /** User editor preferences (font, indentation, wrap, minimap, line numbers, whitespace). */
+  editorPreferences?: EditorPreferences;
 }
 
 /** Lazily compute settings file path (not at module load time) */
@@ -43,7 +49,13 @@ export function loadAppSettings(): AppSettings {
   try {
     const settingsFile = getSettingsFilePath();
     if (fs.existsSync(settingsFile)) {
-      return JSON.parse(fs.readFileSync(settingsFile, 'utf-8')) as AppSettings;
+      const parsed = JSON.parse(fs.readFileSync(settingsFile, 'utf-8')) as AppSettings;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (parsed.editorPreferences !== undefined) {
+          parsed.editorPreferences = normalizeEditorPreferences(parsed.editorPreferences);
+        }
+        return parsed;
+      }
     }
   } catch {
     // ignore corrupt settings
@@ -53,10 +65,18 @@ export function loadAppSettings(): AppSettings {
 
 export function saveAppSettings(settings: Partial<AppSettings>): void {
   const current = loadAppSettings();
+  const normalizedEditorPrefs =
+    settings.editorPreferences !== undefined
+      ? normalizeEditorPreferences(
+          settings.editorPreferences,
+          current.editorPreferences ? normalizeEditorPreferences(current.editorPreferences) : undefined,
+        )
+      : current.editorPreferences;
   const merged: AppSettings = {
     ...current,
     ...settings,
     sessionDir: settings.sessionDir !== undefined ? settings.sessionDir : current.sessionDir,
+    ...(normalizedEditorPrefs !== undefined ? { editorPreferences: normalizedEditorPrefs } : {}),
   };
   const settingsFile = getSettingsFilePath();
   const dir = join(app.getPath('userData'));

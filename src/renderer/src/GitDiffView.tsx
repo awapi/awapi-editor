@@ -4,6 +4,7 @@ import type { ThemeColors } from './theme/ThemeContext';
 import { GIT_ERROR_COLOR, gitButtonStyle } from './GitDialogCommon';
 import { inferLanguageFromFilename } from './languages';
 import { getGitTargetCwd, type GitTarget } from './gitMenu';
+import { formatEditorFontFamilyForCss } from '../../shared/editorPreferences';
 
 const DiffEditorComponent: React.ComponentType<Record<string, unknown>> | undefined = (
   MonacoReact as unknown as { DiffEditor?: React.ComponentType<Record<string, unknown>> }
@@ -55,6 +56,8 @@ export interface GitDiffViewProps {
   toolbarExtra?: React.ReactNode;
   /** Monaco font size; the popup uses 13, the editor tab matches the main editor. */
   fontSize?: number;
+  /** Optional Monaco font family override from editor preferences. */
+  fontFamily?: string | null;
   /** Re-fetch when the window regains focus (files may have changed in another tool). */
   refreshOnFocus?: boolean;
 }
@@ -71,6 +74,7 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
   reloadToken = 0,
   toolbarExtra,
   fontSize = 13,
+  fontFamily,
   refreshOnFocus = false,
 }) => {
   const [state, setState] = useState<DiffState>({ kind: 'loading' });
@@ -183,6 +187,7 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
               originalEditable: false,
               minimap: { enabled: false },
               fontSize,
+              ...(fontFamily !== undefined ? { fontFamily: formatEditorFontFamilyForCss(fontFamily) } : {}),
               // Re-layout when the container is resized.
               automaticLayout: true,
             }}

@@ -47,6 +47,12 @@ import {
 } from '../shared/gitDialog';
 import { ZOOM_STEP, adjustZoom, resetZoom, clearZoomState } from './zoom';
 import {
+  broadcastEditorPreferences,
+  resetEditorPreferences,
+  updateEditorPreferences,
+} from './editorPreferencesIpc';
+import type { EditorPreferences } from '../shared/editorPreferences';
+import {
   GO_TO_LINE_ACCELERATOR,
   SHORTCUTS_REFERENCE_ACCELERATOR,
   TOGGLE_EXPLORER_ACCELERATOR,
@@ -527,18 +533,41 @@ ipcMain.handle('session:load', async () => {
 });
 
 // ── Settings IPC ──────────────────────────────────────────────────────────────
+function broadcastEditorPreferencesToAllWindows(prefs: EditorPreferences): void {
+  broadcastEditorPreferences(BrowserWindow.getAllWindows(), prefs);
+}
+
 ipcMain.handle('settings:load', async () => {
   return loadAppSettings();
 });
 
-ipcMain.handle('settings:save', async (_, settings: AppSettings) => {
+ipcMain.handle('settings:save', async (_, settings: Partial<AppSettings>) => {
   try {
     saveAppSettings(settings);
+    if (settings && typeof settings === 'object' && settings.editorPreferences !== undefined) {
+      const saved = loadAppSettings().editorPreferences;
+      if (saved) broadcastEditorPreferencesToAllWindows(saved);
+    }
     return true;
   } catch (error) {
     console.error('Failed to save settings:', error);
     return false;
   }
+});
+
+ipcMain.handle('settings:setEditorPreferences', async (_, patch: unknown) => {
+  return updateEditorPreferences(patch, {
+    loadSettings: loadAppSettings,
+    saveSettings: saveAppSettings,
+    broadcast: broadcastEditorPreferencesToAllWindows,
+  });
+});
+
+ipcMain.handle('settings:resetEditorPreferences', async () => {
+  return resetEditorPreferences({
+    saveSettings: saveAppSettings,
+    broadcast: broadcastEditorPreferencesToAllWindows,
+  });
 });
 
 // ── Sidebar panel visibility (View → Panels) ────────────────────────────────

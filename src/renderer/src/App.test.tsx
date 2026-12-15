@@ -12,6 +12,41 @@ let mockCursorPosition = { lineNumber: 1, column: 1 };
 let mockSelectionCharCount = 0;
 let cursorPositionListener: ((event: { position: { lineNumber: number; column: number } }) => void) | undefined;
 let cursorSelectionListener: (() => void) | undefined;
+let modelChangeListeners: Array<() => void> = [];
+let currentMockModelPath = '';
+const mockModelsByPath = new Map<
+  string,
+  {
+    tabSize: number;
+    insertSpaces: boolean;
+    getValueLengthInRange: ReturnType<typeof vi.fn>;
+    getValueInRange: ReturnType<typeof vi.fn>;
+    updateOptions: ReturnType<typeof vi.fn>;
+  }
+>();
+
+const mockModelUpdateOptions = vi.fn();
+
+const getOrCreateMockModel = (path: string) => {
+  const key = path || '__default__';
+  let model = mockModelsByPath.get(key);
+  if (!model) {
+    model = {
+      tabSize: 4,
+      insertSpaces: true,
+      getValueLengthInRange: vi.fn(() => mockSelectionCharCount),
+      getValueInRange: vi.fn(() => 'x'.repeat(mockSelectionCharCount)),
+      updateOptions: vi.fn((opts: { tabSize?: number; insertSpaces?: boolean }) => {
+        if (typeof opts.tabSize === 'number') model!.tabSize = opts.tabSize;
+        if (typeof opts.insertSpaces === 'boolean') model!.insertSpaces = opts.insertSpaces;
+        mockModelUpdateOptions(opts);
+      }),
+    };
+    mockModelsByPath.set(key, model);
+  }
+  return model;
+};
+
 let mockSelection = {
   startLineNumber: 1,
   startColumn: 1,
@@ -27,6 +62,9 @@ const resetMonacoMockState = () => {
   mockSelectionCharCount = 0;
   cursorPositionListener = undefined;
   cursorSelectionListener = undefined;
+  modelChangeListeners = [];
+  currentMockModelPath = '';
+  mockModelsByPath.clear();
   mockSelection = {
     startLineNumber: 1,
     startColumn: 1,
@@ -70,10 +108,15 @@ const mockEditorInstance = {
   setSelection: vi.fn(),
   revealLineInCenter: vi.fn(),
   focus: vi.fn(),
-  getModel: vi.fn(() => ({
-    getValueLengthInRange: vi.fn(() => mockSelectionCharCount),
-    getValueInRange: vi.fn(() => 'x'.repeat(mockSelectionCharCount)),
-  })),
+  getModel: vi.fn(() => getOrCreateMockModel(currentMockModelPath)),
+  onDidChangeModel: vi.fn((listener: () => void) => {
+    modelChangeListeners.push(listener);
+    return {
+      dispose: () => {
+        modelChangeListeners = modelChangeListeners.filter(l => l !== listener);
+      },
+    };
+  }),
   onDidChangeCursorPosition: vi.fn((listener: (event: { position: { lineNumber: number; column: number } }) => void) => {
     cursorPositionListener = listener;
     return {
@@ -97,6 +140,7 @@ const mockEditorInstance = {
 };
 
 let capturedDiffProps: any = undefined;
+let capturedEditorPropsList: any[] = [];
 
 // xterm.js needs a real canvas/layout; App tests only need a stand-in.
 vi.mock('@xterm/xterm', () => ({
@@ -122,10 +166,23 @@ vi.mock('@xterm/addon-fit', () => ({
 vi.mock('@monaco-editor/react', () => ({
   default: vi.fn((props: any) => {
     capturedEditorOnChange = props.onChange;
+    capturedEditorPropsList.push(props);
+    const mountedRef = React.useRef(false);
+    const prevPathRef = React.useRef<string | undefined>(props.path);
     React.useEffect(() => {
-      props.onMount?.(mockEditorInstance);
-      // Run once per mounted mock editor instance to mirror Monaco behavior.
-    }, []);
+      currentMockModelPath = props.path ?? '';
+      getOrCreateMockModel(currentMockModelPath);
+      if (!mountedRef.current) {
+        mountedRef.current = true;
+        prevPathRef.current = props.path;
+        props.onMount?.(mockEditorInstance);
+        return;
+      }
+      if (prevPathRef.current !== props.path) {
+        prevPathRef.current = props.path;
+        modelChangeListeners.forEach(listener => listener());
+      }
+    }, [props.path]);
     return null;
   }),
   DiffEditor: vi.fn((props: any) => {
@@ -138,6 +195,8 @@ describe('Editor Core Tests', () => {
   beforeEach(() => {
     resetMonacoMockState();
     capturedDiffProps = undefined;
+    capturedEditorPropsList = [];
+    mockModelUpdateOptions.mockClear();
     (window as any).electronAPI = {
       onNewFile: vi.fn(),
       onOpenFile: vi.fn(),
@@ -187,6 +246,30 @@ describe('Editor Core Tests', () => {
       readFile: vi.fn().mockResolvedValue({ filePath: '/mock/path/file.txt', content: 'mock content' }),
       saveSession: vi.fn().mockResolvedValue(true),
       loadSession: vi.fn().mockResolvedValue(null), // no previous session by default
+      loadSettings: vi.fn().mockResolvedValue({ sessionDir: null }),
+      saveSettings: vi.fn().mockResolvedValue(true),
+      setEditorPreferences: vi.fn().mockImplementation(async (patch: Record<string, unknown>) => ({
+        fontFamily: null,
+        fontSize: 14,
+        tabSize: 4,
+        insertSpaces: true,
+        wordWrap: true,
+        minimap: null,
+        lineNumbers: 'on',
+        renderWhitespace: 'none',
+        ...patch,
+      })),
+      resetEditorPreferences: vi.fn().mockResolvedValue({
+        fontFamily: null,
+        fontSize: 14,
+        tabSize: 4,
+        insertSpaces: true,
+        wordWrap: true,
+        minimap: null,
+        lineNumbers: 'on',
+        renderWhitespace: 'none',
+      }),
+      onEditorPreferencesChanged: vi.fn(() => () => {}),
       applyNativeTheme: vi.fn().mockResolvedValue(undefined),
       getPopoutData: vi.fn().mockResolvedValue(null),
       moveToMain: vi.fn().mockResolvedValue(undefined),
@@ -3160,6 +3243,336 @@ describe('Editor Core Tests', () => {
       expect(screen.getByTestId('image-viewer')).toBeTruthy();
       const img = screen.getByTestId('image-viewer-img') as HTMLImageElement;
       expect(decodeURIComponent(img.getAttribute('src')!.replace('data:image/svg+xml;utf8,', ''))).toBe(updatedSvg);
+    });
+  });
+
+  describe('Editor preferences (UX-01)', () => {
+    it('applies loaded preferences and live broadcasts to single, split, and diff editors and persists toolbar toggles', async () => {
+      let broadcastCb: ((prefs: any) => void) | undefined;
+      const api = (window as any).electronAPI;
+      const loadedPrefs = {
+        fontFamily: 'JetBrains Mono',
+        fontSize: 17,
+        tabSize: 2,
+        insertSpaces: false,
+        wordWrap: false,
+        minimap: false,
+        lineNumbers: 'relative',
+        renderWhitespace: 'boundary',
+      };
+      api.loadSettings.mockResolvedValue({
+        sessionDir: null,
+        editorPreferences: loadedPrefs,
+      });
+      api.setEditorPreferences = vi.fn().mockImplementation(async (patch: Record<string, unknown>) => ({
+        ...loadedPrefs,
+        ...patch,
+      }));
+      api.onEditorPreferencesChanged = vi.fn((cb: (prefs: any) => void) => {
+        broadcastCb = cb;
+        return () => {};
+      });
+      api.loadSession.mockResolvedValue({
+        activeTabId: 'tab-1',
+        tabs: [
+          { id: 'tab-1', title: 'one.ts', filePath: null, content: 'const a = 1;', isDirty: true, eol: 'LF' },
+          { id: 'tab-2', title: 'two.ts', filePath: null, content: 'const b = 2;', isDirty: true, eol: 'LF' },
+        ],
+      });
+
+      render(<ThemeProvider><App /></ThemeProvider>);
+      await waitFor(() => expect(capturedEditorPropsList.at(-1)?.options?.fontSize).toBe(17));
+
+      // Single editor reflects all loaded preferences.
+      expect(capturedEditorPropsList.at(-1)?.options).toMatchObject({
+        fontFamily: 'JetBrains Mono',
+        fontSize: 17,
+        tabSize: 2,
+        insertSpaces: false,
+        wordWrap: 'off',
+        minimap: { enabled: false },
+        lineNumbers: 'relative',
+        renderWhitespace: 'boundary',
+        renderControlCharacters: true,
+      });
+      expect(mockModelUpdateOptions).toHaveBeenCalledWith({ tabSize: 2, insertSpaces: false });
+
+      // Toolbar wrap toggle persists via setEditorPreferences.
+      fireEvent.click(screen.getByTestId('word-wrap-toggle'));
+      expect(api.setEditorPreferences).toHaveBeenCalledWith({ wordWrap: true });
+
+      // Switch to Split View and verify both panes reflect initial minimap: false,
+      // then receive live broadcast updates including minimap: true.
+      capturedEditorPropsList = [];
+      fireEvent.click(screen.getByTestId('split-view-toggle'));
+      await waitFor(() => expect(screen.getByTestId('split-view-container')).toBeTruthy());
+
+      const initialTwoSplit = capturedEditorPropsList.slice(-2);
+      expect(initialTwoSplit).toHaveLength(2);
+      for (const pane of initialTwoSplit) {
+        expect(pane.options).toMatchObject({
+          minimap: { enabled: false },
+        });
+      }
+
+      act(() => {
+        broadcastCb?.({
+          fontFamily: 'Fira Code',
+          fontSize: 19,
+          tabSize: 8,
+          insertSpaces: true,
+          wordWrap: false,
+          minimap: true,
+          lineNumbers: 'off',
+          renderWhitespace: 'all',
+        });
+      });
+
+      const lastTwoSplit = capturedEditorPropsList.slice(-2);
+      expect(lastTwoSplit).toHaveLength(2);
+      for (const pane of lastTwoSplit) {
+        expect(pane.options).toMatchObject({
+          fontFamily: 'Fira Code',
+          fontSize: 19,
+          tabSize: 8,
+          insertSpaces: true,
+          wordWrap: 'off',
+          minimap: { enabled: true },
+          lineNumbers: 'off',
+          renderWhitespace: 'all',
+        });
+      }
+
+      // Switch to Diff View and verify DiffEditor receives the same live preferences.
+      fireEvent.click(screen.getByTestId('diff-mode-button'));
+      await waitFor(() => expect(screen.getByTestId('diff-view-container')).toBeTruthy());
+      expect(capturedDiffProps?.options).toMatchObject({
+        fontFamily: 'Fira Code',
+        fontSize: 19,
+        tabSize: 8,
+        insertSpaces: true,
+        wordWrap: 'off',
+        minimap: { enabled: false },
+        lineNumbers: 'off',
+        renderWhitespace: 'all',
+      });
+    });
+
+    it('preserves legacy minimap defaults without settings (on in single, off in split panes)', async () => {
+      const api = (window as any).electronAPI;
+      api.loadSettings.mockResolvedValue({ sessionDir: null });
+      api.loadSession.mockResolvedValue({
+        activeTabId: 'tab-1',
+        tabs: [
+          { id: 'tab-1', title: 'one.ts', filePath: null, content: 'const a = 1;', isDirty: true, eol: 'LF' },
+          { id: 'tab-2', title: 'two.ts', filePath: null, content: 'const b = 2;', isDirty: true, eol: 'LF' },
+        ],
+      });
+
+      render(<ThemeProvider><App /></ThemeProvider>);
+      await waitFor(() => expect(capturedEditorPropsList.at(-1)?.options?.minimap).toEqual({ enabled: true }));
+
+      capturedEditorPropsList = [];
+      fireEvent.click(screen.getByTestId('split-view-toggle'));
+      await waitFor(() => expect(screen.getByTestId('split-view-container')).toBeTruthy());
+
+      const splitPanes = capturedEditorPropsList.slice(-2);
+      expect(splitPanes).toHaveLength(2);
+      for (const pane of splitPanes) {
+        expect(pane.options).toMatchObject({
+          minimap: { enabled: false },
+        });
+      }
+    });
+
+    it('reapplies indentation preferences when switching tabs without remounting Monaco, including after reset', async () => {
+      let broadcastCb: ((prefs: any) => void) | undefined;
+      const api = (window as any).electronAPI;
+      api.loadSettings.mockResolvedValue({ sessionDir: null });
+      api.onEditorPreferencesChanged = vi.fn((cb: (prefs: any) => void) => {
+        broadcastCb = cb;
+        return () => {};
+      });
+      api.loadSession.mockResolvedValue({
+        activeTabId: 'tab-a',
+        tabs: [
+          { id: 'tab-a', title: 'alpha.ts', filePath: null, content: 'const a = 1;', isDirty: true, eol: 'LF' },
+          { id: 'tab-b', title: 'beta.ts', filePath: null, content: 'const b = 2;', isDirty: true, eol: 'LF' },
+          { id: 'tab-c', title: 'gamma.ts', filePath: null, content: '\tconst c = 3;', isDirty: true, eol: 'LF' },
+        ],
+      });
+
+      // Simulate Monaco having detected 8-wide tabs on alpha.ts and gamma.ts.
+      const alphaModel = getOrCreateMockModel('alpha.ts');
+      alphaModel.tabSize = 8;
+      alphaModel.insertSpaces = false;
+      const gammaModel = getOrCreateMockModel('gamma.ts');
+      gammaModel.tabSize = 8;
+      gammaModel.insertSpaces = false;
+
+      render(
+        <React.StrictMode>
+          <ThemeProvider><App /></ThemeProvider>
+        </React.StrictMode>,
+      );
+      await waitFor(() => screen.getByText(/beta\.ts/));
+
+      // Without custom settings (even under React.StrictMode), Monaco-detected indentation is preserved.
+      expect(getOrCreateMockModel('alpha.ts')).toMatchObject({ tabSize: 8, insertSpaces: false });
+      fireEvent.click(screen.getByText(/beta\.ts/));
+      fireEvent.click(screen.getByText(/alpha\.ts/));
+      expect(mockModelUpdateOptions).not.toHaveBeenCalled();
+      expect(getOrCreateMockModel('alpha.ts')).toMatchObject({ tabSize: 8, insertSpaces: false });
+
+      // Update indentation to 2 / tabs while viewing tab A.
+      act(() => {
+        broadcastCb?.({
+          fontFamily: null,
+          fontSize: 14,
+          tabSize: 2,
+          insertSpaces: false,
+          wordWrap: true,
+          minimap: null,
+          lineNumbers: 'on',
+          renderWhitespace: 'none',
+        });
+      });
+      expect(getOrCreateMockModel('alpha.ts')).toMatchObject({ tabSize: 2, insertSpaces: false });
+
+      // Switch to tab B without remounting Monaco — tab B's model must pick up width 2 / tabs.
+      fireEvent.click(screen.getByText(/beta\.ts/));
+      await waitFor(() => {
+        expect(getOrCreateMockModel('beta.ts')).toMatchObject({ tabSize: 2, insertSpaces: false });
+      });
+
+      // Switch back to tab A and reset to defaults (4 / spaces), then switch to tab B again.
+      fireEvent.click(screen.getByText(/alpha\.ts/));
+      act(() => {
+        broadcastCb?.({
+          fontFamily: null,
+          fontSize: 14,
+          tabSize: 4,
+          insertSpaces: true,
+          wordWrap: true,
+          minimap: null,
+          lineNumbers: 'on',
+          renderWhitespace: 'none',
+        });
+      });
+      expect(getOrCreateMockModel('alpha.ts')).toMatchObject({ tabSize: 4, insertSpaces: true });
+
+      fireEvent.click(screen.getByText(/beta\.ts/));
+      await waitFor(() => {
+        expect(getOrCreateMockModel('beta.ts')).toMatchObject({ tabSize: 4, insertSpaces: true });
+      });
+
+      // Switching to a never-overridden model (gamma.ts) after reset preserves its detected 8 / tabs.
+      fireEvent.click(screen.getByText(/gamma\.ts/));
+      await waitFor(() => {
+        expect(capturedEditorPropsList.at(-1)?.path).toBe('gamma.ts');
+      });
+      expect(getOrCreateMockModel('gamma.ts')).toMatchObject({ tabSize: 8, insertSpaces: false });
+      expect(capturedEditorPropsList.at(-1)?.options).toMatchObject({ detectIndentation: true });
+    });
+
+    it('restores previously overridden models via model.detectIndentation when resetting to defaults', async () => {
+      let broadcastCb: ((prefs: any) => void) | undefined;
+      const api = (window as any).electronAPI;
+      api.loadSettings.mockResolvedValue({ sessionDir: null });
+      api.onEditorPreferencesChanged = vi.fn((cb: (prefs: any) => void) => {
+        broadcastCb = cb;
+        return () => {};
+      });
+      api.loadSession.mockResolvedValue({
+        activeTabId: 'tab-a',
+        tabs: [
+          { id: 'tab-a', title: 'alpha.ts', filePath: null, content: '\tconst a = 1;', isDirty: true, eol: 'LF' },
+        ],
+      });
+
+      const detectIndentation = vi.fn((defaultInsertSpaces: boolean, defaultTabSize: number) => {
+        // Simulate Monaco re-detecting 8-wide tabs from file content.
+        void defaultInsertSpaces;
+        void defaultTabSize;
+        alphaModel.tabSize = 8;
+        alphaModel.insertSpaces = false;
+      });
+      const alphaModel = getOrCreateMockModel('alpha.ts') as ReturnType<typeof getOrCreateMockModel> & {
+        detectIndentation?: typeof detectIndentation;
+      };
+      alphaModel.tabSize = 8;
+      alphaModel.insertSpaces = false;
+      alphaModel.detectIndentation = detectIndentation;
+
+      render(
+        <React.StrictMode>
+          <ThemeProvider><App /></ThemeProvider>
+        </React.StrictMode>,
+      );
+      await waitFor(() => screen.getByText(/alpha\.ts/));
+      expect(detectIndentation).not.toHaveBeenCalled();
+      expect(alphaModel).toMatchObject({ tabSize: 8, insertSpaces: false });
+
+      // Override to 2 / spaces.
+      act(() => {
+        broadcastCb?.({
+          fontFamily: null,
+          fontSize: 14,
+          tabSize: 2,
+          insertSpaces: true,
+          detectIndentation: false,
+          wordWrap: true,
+          minimap: null,
+          lineNumbers: 'on',
+          renderWhitespace: 'none',
+        });
+      });
+      expect(alphaModel).toMatchObject({ tabSize: 2, insertSpaces: true });
+
+      // Explicitly selecting 4 spaces (detectIndentation: false) applies 4 spaces
+      // and must NOT trigger auto-detection back to tabs.
+      act(() => {
+        broadcastCb?.({
+          fontFamily: null,
+          fontSize: 14,
+          tabSize: 4,
+          insertSpaces: true,
+          detectIndentation: false,
+          wordWrap: true,
+          minimap: null,
+          lineNumbers: 'on',
+          renderWhitespace: 'none',
+        });
+      });
+      expect(detectIndentation).not.toHaveBeenCalled();
+      expect(alphaModel).toMatchObject({ tabSize: 4, insertSpaces: true });
+      expect(capturedEditorPropsList.at(-1)?.options).toMatchObject({
+        tabSize: 4,
+        insertSpaces: true,
+        detectIndentation: false,
+      });
+
+      // Reset to defaults (detectIndentation: true): re-runs Monaco's detectIndentation(true, 4) on the overridden model.
+      act(() => {
+        broadcastCb?.({
+          fontFamily: null,
+          fontSize: 14,
+          tabSize: 4,
+          insertSpaces: true,
+          detectIndentation: true,
+          wordWrap: true,
+          minimap: null,
+          lineNumbers: 'on',
+          renderWhitespace: 'none',
+        });
+      });
+      expect(detectIndentation).toHaveBeenCalledWith(true, 4);
+      expect(alphaModel).toMatchObject({ tabSize: 8, insertSpaces: false });
+      expect(capturedEditorPropsList.at(-1)?.options).toMatchObject({
+        tabSize: 4,
+        insertSpaces: true,
+        detectIndentation: true,
+      });
     });
   });
 });

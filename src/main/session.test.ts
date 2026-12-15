@@ -153,4 +153,76 @@ describe('session settings and recent files', () => {
     expect(loaded.explorerVisible).toBe(true);
     expect(loaded.favoriteFolders).toEqual(['/workspace/project', '/workspace/docs']);
   });
+
+  it('leaves editorPreferences undefined when absent in settings.json', () => {
+    expect(loadAppSettings().editorPreferences).toBeUndefined();
+  });
+
+  it('normalizes editorPreferences on save and load so invalid values never persist', () => {
+    saveAppSettings({
+      editorPreferences: {
+        fontFamily: '  Fira Code; color: red  ',
+        fontSize: 999,
+        tabSize: 0,
+        insertSpaces: false,
+        detectIndentation: false,
+        wordWrap: false,
+        minimap: false,
+        lineNumbers: 'relative',
+        renderWhitespace: 'all',
+      },
+    });
+    const loaded = loadAppSettings();
+    expect(loaded.editorPreferences).toEqual({
+      fontFamily: 'Fira Code color red',
+      fontSize: 40,
+      tabSize: 1,
+      insertSpaces: false,
+      detectIndentation: false,
+      wordWrap: false,
+      minimap: false,
+      lineNumbers: 'relative',
+      renderWhitespace: 'all',
+    });
+
+    // Explicit 4 spaces (detectIndentation: false) persists across save/load.
+    saveAppSettings({
+      editorPreferences: {
+        ...loaded.editorPreferences!,
+        tabSize: 4,
+        insertSpaces: true,
+        detectIndentation: false,
+      },
+    });
+    expect(loadAppSettings().editorPreferences).toMatchObject({
+      tabSize: 4,
+      insertSpaces: true,
+      detectIndentation: false,
+    });
+
+    // Corrupt values written directly to settings.json are normalized on load.
+    files.set(
+      '/mock-userdata/settings.json',
+      JSON.stringify({
+        sessionDir: null,
+        editorPreferences: {
+          fontSize: 'huge',
+          tabSize: -5,
+          lineNumbers: 'bogus',
+          renderWhitespace: 42,
+        },
+      }),
+    );
+    expect(loadAppSettings().editorPreferences).toEqual({
+      fontFamily: null,
+      fontSize: 14,
+      tabSize: 1,
+      insertSpaces: true,
+      detectIndentation: false,
+      wordWrap: true,
+      minimap: null,
+      lineNumbers: 'on',
+      renderWhitespace: 'none',
+    });
+  });
 });

@@ -8,11 +8,13 @@ let App: React.FC;
 let ThemeProvider: React.FC<{ children: React.ReactNode }>;
 let capturedEditorOnChange: ((value: string | undefined) => void) | undefined;
 let capturedEditorValue: string | undefined;
+let capturedEditorOptions: Record<string, unknown> | undefined;
 
 vi.mock('@monaco-editor/react', () => ({
   default: vi.fn((props: any) => {
     capturedEditorOnChange = props.onChange;
     capturedEditorValue = props.value;
+    capturedEditorOptions = props.options;
     return null;
   }),
   DiffEditor: vi.fn(() => null),
@@ -260,5 +262,79 @@ describe('Pop-out sidebar panels (View → Panels)', () => {
     expect(screen.queryByTestId('file-explorer-sidebar')).toBeNull();
     expect(api.setSidebarPanelVisibility).not.toHaveBeenCalled();
     expect(api.saveSettings).not.toHaveBeenCalledWith(expect.objectContaining({ sidebarPanels: expect.anything() }));
+  });
+});
+
+describe('Pop-out editor preferences (UX-01)', () => {
+  it('loads persisted editor preferences and applies live broadcasts in pop-out windows', async () => {
+    let broadcastCb: ((prefs: any) => void) | undefined;
+    const api = createElectronApiMock({
+      getPopoutData: vi.fn().mockResolvedValue({
+        id: 'pop-pref-1',
+        title: 'prefs.ts',
+        filePath: '/tmp/prefs.ts',
+        content: 'export const x = 1;',
+        savedContent: 'export const x = 1;',
+        isDirty: false,
+        eol: 'LF',
+      }),
+      getAlwaysOnTop: vi.fn().mockResolvedValue(false),
+      loadSettings: vi.fn().mockResolvedValue({
+        sessionDir: null,
+        editorPreferences: {
+          fontFamily: 'Cascadia Code',
+          fontSize: 16,
+          tabSize: 2,
+          insertSpaces: false,
+          wordWrap: false,
+          minimap: false,
+          lineNumbers: 'relative',
+          renderWhitespace: 'trailing',
+        },
+      }),
+      onEditorPreferencesChanged: vi.fn((cb: (prefs: any) => void) => {
+        broadcastCb = cb;
+        return () => {};
+      }),
+    }) as any;
+    (window as any).electronAPI = api;
+
+    render(<ThemeProvider><App /></ThemeProvider>);
+    await waitFor(() => expect(capturedEditorOptions?.fontSize).toBe(16));
+    expect(capturedEditorOptions).toMatchObject({
+      fontFamily: 'Cascadia Code',
+      fontSize: 16,
+      tabSize: 2,
+      insertSpaces: false,
+      wordWrap: 'off',
+      minimap: { enabled: false },
+      lineNumbers: 'relative',
+      renderWhitespace: 'trailing',
+    });
+
+    act(() => {
+      broadcastCb?.({
+        fontFamily: null,
+        fontSize: 14,
+        tabSize: 4,
+        insertSpaces: true,
+        wordWrap: true,
+        minimap: true,
+        lineNumbers: 'on',
+        renderWhitespace: 'none',
+      });
+    });
+
+    expect(Object.prototype.hasOwnProperty.call(capturedEditorOptions, 'fontFamily')).toBe(true);
+    expect(capturedEditorOptions).toMatchObject({
+      fontFamily: undefined,
+      fontSize: 14,
+      tabSize: 4,
+      insertSpaces: true,
+      wordWrap: 'on',
+      minimap: { enabled: true },
+      lineNumbers: 'on',
+      renderWhitespace: 'none',
+    });
   });
 });

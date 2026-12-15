@@ -36,6 +36,11 @@ import {
   type SidebarPanelVisibility,
 } from '../../shared/sidebarPanels';
 import {
+  hasCustomIndentation,
+  toMonacoEditorOptions,
+} from '../../shared/editorPreferences';
+import { useEditorPreferences } from './useEditorPreferences';
+import {
   hidePanel,
   isSidebarShown,
   revealFolderTree,
@@ -104,8 +109,21 @@ const App: React.FC = () => {
   const [secondaryTabId, setSecondaryTabId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<EditorViewMode>('single');
   const [alwaysOnTop, setAlwaysOnTop] = useState<boolean>(false);
-  const [wordWrap, setWordWrap] = useState<boolean>(true);
-  const [showWhitespace, setShowWhitespace] = useState<boolean>(false);
+  const { preferences: editorPrefs, updatePreferences: updateEditorPrefs } = useEditorPreferences();
+  const wordWrap = editorPrefs.wordWrap;
+  const showWhitespace = editorPrefs.renderWhitespace !== 'none';
+  const toggleWordWrap = React.useCallback(() => {
+    updateEditorPrefs({ wordWrap: !editorPrefs.wordWrap });
+  }, [editorPrefs.wordWrap, updateEditorPrefs]);
+  const toggleWhitespace = React.useCallback(() => {
+    updateEditorPrefs({
+      renderWhitespace: editorPrefs.renderWhitespace === 'none' ? 'all' : 'none',
+    });
+  }, [editorPrefs.renderWhitespace, updateEditorPrefs]);
+  const toggleWhitespaceRef = React.useRef(toggleWhitespace);
+  toggleWhitespaceRef.current = toggleWhitespace;
+  const editorPrefsRef = React.useRef(editorPrefs);
+  editorPrefsRef.current = editorPrefs;
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [isHelpOpen, setIsHelpOpen] = useState(false);
@@ -140,9 +158,13 @@ const App: React.FC = () => {
   const [renameInput, setRenameInput] = useState('');
   const [renameError, setRenameError] = useState<string | null>(null);
   const editorRef = React.useRef<any>(null);
+  const secondaryEditorRef = React.useRef<any>(null);
+  const diffModifiedEditorRef = React.useRef<any>(null);
   const editorDisposablesRef = React.useRef<Array<{ dispose: () => void }>>([]);
+  const secondaryEditorDisposableRef = React.useRef<{ dispose: () => void } | null>(null);
   const pendingJumpRef = React.useRef<{ lineNumber: number; column: number; matchLength?: number } | null>(null);
   const diffEditorDisposableRef = React.useRef<{ dispose: () => void } | null>(null);
+  const diffEditorModelDisposableRef = React.useRef<{ dispose: () => void } | null>(null);
   const diffModifiedTabIdRef = React.useRef<string | null>(null);
   const popoutCloseInFlightRef = React.useRef(false);
   /**
@@ -310,6 +332,12 @@ const App: React.FC = () => {
     return () => {
       editorDisposablesRef.current.forEach(d => d.dispose());
       editorDisposablesRef.current = [];
+      secondaryEditorDisposableRef.current?.dispose();
+      secondaryEditorDisposableRef.current = null;
+      diffEditorDisposableRef.current?.dispose();
+      diffEditorDisposableRef.current = null;
+      diffEditorModelDisposableRef.current?.dispose();
+      diffEditorModelDisposableRef.current = null;
     };
   }, []);
 
@@ -916,7 +944,7 @@ const App: React.FC = () => {
       });
 
       w.electronAPI.onToggleWhitespace?.(() => {
-        setShowWhitespace(prev => !prev);
+        toggleWhitespaceRef.current();
       });
 
       w.electronAPI.onToggleExplorer?.(() => {
@@ -1872,6 +1900,60 @@ const App: React.FC = () => {
     updateTabContent(effectiveSecondaryTabId, value);
   };
 
+  const overriddenIndentationModelsRef = React.useRef<WeakSet<object>>(new WeakSet());
+
+  const syncEditorIndentationIfNeeded = React.useCallback((editor: any) => {
+    const model = editor?.getModel?.();
+    if (!model || typeof model !== 'object') return;
+    const prefs = editorPrefsRef.current;
+
+    if (hasCustomIndentation(prefs)) {
+      if (typeof model.updateOptions === 'function') {
+        model.updateOptions({ tabSize: prefs.tabSize, insertSpaces: prefs.insertSpaces });
+        overriddenIndentationModelsRef.current.add(model);
+      }
+      return;
+    }
+
+    if (overriddenIndentationModelsRef.current.has(model)) {
+      overriddenIndentationModelsRef.current.delete(model);
+      if (typeof model.detectIndentation === 'function') {
+        model.detectIndentation(prefs.insertSpaces, prefs.tabSize);
+      } else if (typeof model.updateOptions === 'function') {
+        model.updateOptions({ tabSize: prefs.tabSize, insertSpaces: prefs.insertSpaces });
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    syncEditorIndentationIfNeeded(editorRef.current);
+    syncEditorIndentationIfNeeded(secondaryEditorRef.current);
+    syncEditorIndentationIfNeeded(diffModifiedEditorRef.current);
+  }, [
+    editorPrefs.tabSize,
+    editorPrefs.insertSpaces,
+    editorPrefs.detectIndentation,
+    activeTabId,
+    activeTab?.title,
+    effectiveSecondaryTabId,
+    secondaryTab?.title,
+    viewMode,
+    syncEditorIndentationIfNeeded,
+  ]);
+
+  const handleSecondaryEditorMount = (editor: any) => {
+    secondaryEditorDisposableRef.current?.dispose();
+    secondaryEditorDisposableRef.current = null;
+    secondaryEditorRef.current = editor;
+    syncEditorIndentationIfNeeded(editor);
+    const modelDisposable = editor?.onDidChangeModel?.(() => {
+      syncEditorIndentationIfNeeded(editor);
+    });
+    if (modelDisposable) {
+      secondaryEditorDisposableRef.current = modelDisposable;
+    }
+  };
+
   /**
    * Wires the diff editor's modified (right-hand) side back into tab state.
    * The listener is registered once per mount, so it reads the target tab id
@@ -1884,9 +1966,21 @@ const App: React.FC = () => {
   const handleDiffEditorMount = (diffEditor: any) => {
     diffEditorDisposableRef.current?.dispose();
     diffEditorDisposableRef.current = null;
+    diffEditorModelDisposableRef.current?.dispose();
+    diffEditorModelDisposableRef.current = null;
     const originalEditor = diffEditor?.getOriginalEditor?.();
     if (originalEditor) handlePrimaryEditorMount(originalEditor);
     const modifiedEditor = diffEditor?.getModifiedEditor?.();
+    diffModifiedEditorRef.current = modifiedEditor ?? null;
+    if (modifiedEditor) {
+      syncEditorIndentationIfNeeded(modifiedEditor);
+      const modelDisposable = modifiedEditor.onDidChangeModel?.(() => {
+        syncEditorIndentationIfNeeded(modifiedEditor);
+      });
+      if (modelDisposable) {
+        diffEditorModelDisposableRef.current = modelDisposable;
+      }
+    }
     if (!modifiedEditor?.onDidChangeModelContent) return;
     diffEditorDisposableRef.current = modifiedEditor.onDidChangeModelContent(() => {
       const targetId = diffModifiedTabIdRef.current;
@@ -1926,6 +2020,14 @@ const App: React.FC = () => {
     editorDisposablesRef.current.forEach(d => d.dispose());
     editorDisposablesRef.current = [];
     editorRef.current = editor;
+    syncEditorIndentationIfNeeded(editor);
+
+    const modelDisposable = editor.onDidChangeModel?.(() => {
+      syncEditorIndentationIfNeeded(editor);
+    });
+    if (modelDisposable) {
+      editorDisposablesRef.current.push(modelDisposable);
+    }
 
     const position = editor.getPosition?.();
     if (position) {
@@ -2536,7 +2638,8 @@ const App: React.FC = () => {
                 colors={colors}
                 isLightTheme={currentTheme === 'light'}
                 reloadToken={explorerRefreshToken}
-                fontSize={14}
+                fontSize={editorPrefs.fontSize}
+                fontFamily={editorPrefs.fontFamily}
                 refreshOnFocus
               />
             </div>
@@ -2579,17 +2682,7 @@ const App: React.FC = () => {
                     value={activeTab.content}
                     onChange={handleEditorChange}
                     onMount={handlePrimaryEditorMount}
-                    options={{
-                      minimap: { enabled: false },
-                      fontSize: 14,
-                      wordWrap: wordWrap ? 'on' : 'off',
-                      renderWhitespace: showWhitespace ? 'all' : 'none',
-                      renderControlCharacters: showWhitespace,
-                      formatOnType: true,
-                      formatOnPaste: true,
-                      padding: { top: 6 },
-                      lineNumbersMinChars: 5,
-                    }}
+                    options={toMonacoEditorOptions(editorPrefs, 'split')}
                   />
                 )}
               </div>
@@ -2629,17 +2722,8 @@ const App: React.FC = () => {
                     language={secondaryEffectiveLanguage}
                     value={secondaryTab.content}
                     onChange={handleSecondaryEditorChange}
-                    options={{
-                      minimap: { enabled: false },
-                      fontSize: 14,
-                      wordWrap: wordWrap ? 'on' : 'off',
-                      renderWhitespace: showWhitespace ? 'all' : 'none',
-                      renderControlCharacters: showWhitespace,
-                      formatOnType: true,
-                      formatOnPaste: true,
-                      padding: { top: 6 },
-                      lineNumbersMinChars: 5,
-                    }}
+                    onMount={handleSecondaryEditorMount}
+                    options={toMonacoEditorOptions(editorPrefs, 'split')}
                   />
                 )}
               </div>
@@ -2658,17 +2742,7 @@ const App: React.FC = () => {
                   originalLanguage={effectiveLanguage}
                   modifiedLanguage={secondaryEffectiveLanguage}
                   onMount={handleDiffEditorMount}
-                  options={{
-                    renderSideBySide: true,
-                    // Only the right-hand (modified) side is editable; its edits are
-                    // synced back to the compared tab in handleDiffEditorMount.
-                    readOnly: false,
-                    originalEditable: false,
-                    fontSize: 14,
-                    wordWrap: wordWrap ? 'on' : 'off',
-                    renderWhitespace: showWhitespace ? 'all' : 'none',
-                    minimap: { enabled: false },
-                  }}
+                  options={toMonacoEditorOptions(editorPrefs, 'diff')}
                 />
               ) : null}
             </div>
@@ -2788,17 +2862,7 @@ const App: React.FC = () => {
                   value={activeTab.content}
                   onChange={handleEditorChange}
                   onMount={handlePrimaryEditorMount}
-                  options={{
-                    minimap: { enabled: true },
-                    fontSize: 14,
-                    wordWrap: wordWrap ? 'on' : 'off',
-                    renderWhitespace: showWhitespace ? 'all' : 'none',
-                    renderControlCharacters: showWhitespace,
-                    formatOnType: true,
-                    formatOnPaste: true,
-                    padding: { top: 6 },
-                    lineNumbersMinChars: 6,
-                  }}
+                  options={toMonacoEditorOptions(editorPrefs, 'single')}
                 />
               </div>
             </div>
@@ -3450,7 +3514,7 @@ const App: React.FC = () => {
           data-testid="whitespace-toggle"
           aria-label={showWhitespace ? 'Hide Whitespace & EOL' : 'Show Whitespace & EOL'}
           aria-pressed={showWhitespace}
-          onClick={() => setShowWhitespace(prev => !prev)}
+          onClick={toggleWhitespace}
           title={showWhitespace ? 'Hide Whitespace & EOL' : 'Show Whitespace & EOL'}
           style={{
             width: '28px',
@@ -3478,7 +3542,7 @@ const App: React.FC = () => {
           data-testid="word-wrap-toggle"
           aria-label={wordWrap ? 'Disable Word Wrap' : 'Enable Word Wrap'}
           aria-pressed={wordWrap}
-          onClick={() => setWordWrap(prev => !prev)}
+          onClick={toggleWordWrap}
           title={wordWrap ? 'Disable Word Wrap' : 'Enable Word Wrap'}
           style={{
             width: '28px',

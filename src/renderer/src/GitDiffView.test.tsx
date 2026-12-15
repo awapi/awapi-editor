@@ -47,6 +47,20 @@ describe('GitDiffView', () => {
     expect(diffProps.at(-1)!.modified).toBe('b\n');
   });
 
+  it('passes custom fontFamily and resets null fontFamily to undefined own property', async () => {
+    const { rerender } = render(
+      <GitDiffView target={target} colors={defaultDark} isLightTheme={false} fontSize={14} fontFamily="Fira Code" />,
+    );
+    await screen.findByTestId('mock-diff-editor');
+    expect(diffProps.at(-1)!.options.fontFamily).toBe('Fira Code');
+
+    rerender(
+      <GitDiffView target={target} colors={defaultDark} isLightTheme={false} fontSize={14} fontFamily={null} />,
+    );
+    await waitFor(() => expect(diffProps.at(-1)!.options.fontFamily).toBeUndefined());
+    expect(Object.prototype.hasOwnProperty.call(diffProps.at(-1)!.options, 'fontFamily')).toBe(true);
+  });
+
   it('re-fetches on the Refresh button and when reloadToken changes', async () => {
     const { rerender } = render(<GitDiffView target={target} colors={defaultDark} isLightTheme={false} reloadToken={0} />);
     await waitFor(() => expect(getGitDiff).toHaveBeenCalledTimes(1));

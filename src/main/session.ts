@@ -1,5 +1,5 @@
 import { app } from 'electron';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import * as fs from 'fs';
 import type { EncodingKind } from '../shared/encodings';
 import type { SidebarPanelVisibility } from '../shared/sidebarPanels';
@@ -16,6 +16,8 @@ export interface AppSettings {
   theme?: string | null;
   /** Most recently opened/saved file paths (newest first). */
   recentFiles?: string[];
+  /** Shared starting directory for Open File and Open Folder. */
+  lastOpenDirectory?: string;
   /** "Open in External Terminal" app. null/undefined = automatic; see TerminalPreference. */
   externalTerminal?: string | null;
   /** Shell for the integrated terminal. null/undefined = automatic; see TerminalPreference. */
@@ -62,6 +64,34 @@ export function saveAppSettings(settings: Partial<AppSettings>): void {
     fs.mkdirSync(dir, { recursive: true });
   }
   fs.writeFileSync(settingsFile, JSON.stringify(merged), 'utf-8');
+}
+
+export async function pickOpenPaths(
+  kind: 'file' | 'folder',
+  showDialog: (defaultPath: string | undefined) => Promise<Electron.OpenDialogReturnValue>,
+): Promise<string[]> {
+  const previous = loadAppSettings().lastOpenDirectory;
+  let defaultPath: string | undefined;
+  if (typeof previous === 'string' && previous) {
+    try {
+      if ((await fs.promises.stat(previous)).isDirectory()) defaultPath = previous;
+    } catch (error) {
+      console.warn('Last open directory is unavailable:', error);
+    }
+  }
+
+  const { canceled, filePaths } = await showDialog(defaultPath);
+  if (canceled || !filePaths.length) return [];
+
+  const directory = kind === 'file' ? dirname(filePaths[0]) : filePaths[0];
+  if (directory !== previous) {
+    try {
+      saveAppSettings({ lastOpenDirectory: directory });
+    } catch (error) {
+      console.error('Failed to remember the open directory:', error);
+    }
+  }
+  return filePaths;
 }
 
 /** Return the list of recently opened/saved file paths (newest first). */

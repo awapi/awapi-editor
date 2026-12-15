@@ -28,6 +28,7 @@ Awapi Editor is a fast, lightweight, universal text editor built specifically fo
   - [testing](./.agents/skills/testing/SKILL.md) — Writing and running Vitest & React Testing Library unit/component tests and typechecking.
   - [release](./.agents/skills/release/SKILL.md) — `/release`: cut and publish the next version (`0.4.9 → 0.5.0`), plus packaging cross-platform releases (`.dmg`, `.exe`, `.msi`, `.AppImage`, `.deb`).
   - [gitpush](./.agents/skills/gitpush/SKILL.md) — `/gitpush`: commit all changes with a meaningful Conventional Commits message and push.
+  - [orchestrator](./.agents/skills/orchestrator/SKILL.md) — `/orchestrator`: run numbered release tasks in visible Herdr Desktop terminals. An explicit run authorizes one local commit per validated task, never a push. Only the Python controller commits, not phase workers.
 
 ## 🚨 CRITICAL: Testing Requirements
 - **Unit Tests are Mandatory:** Whenever you create a new method, function, or UI component—or modify an existing one—you MUST add and update the corresponding unit tests immediately.

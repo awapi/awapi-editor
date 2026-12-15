@@ -133,6 +133,7 @@ import {
   saveSession, 
   loadSession,
   getRecentFiles,
+  pickOpenPaths,
   addRecentFile,
   clearRecentFiles,
   removeRecentFile,
@@ -474,10 +475,11 @@ function readTargetFileForTab(fp: string, explicitEncoding?: EncodingKind) {
 ipcMain.handle('dialog:openFile', async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
   if (!win) return null;
-  const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+  const filePaths = await pickOpenPaths('file', defaultPath => dialog.showOpenDialog(win, {
+    defaultPath,
     properties: ['openFile', 'multiSelections'],
-  });
-  if (canceled || filePaths.length === 0) return null;
+  }));
+  if (filePaths.length === 0) return null;
 
   const { files, failures } = readFilesForOpen(filePaths, (fp) => readTargetFileForTab(fp));
 
@@ -597,12 +599,12 @@ ipcMain.handle('settings:openInExplorer', async (_, dirPath: string) => {
 ipcMain.handle('explorer:openFolderDialog', async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
   if (!win) return null;
-  const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+  const filePaths = await pickOpenPaths('folder', defaultPath => dialog.showOpenDialog(win, {
+    defaultPath,
     properties: ['openDirectory'],
     title: 'Open Folder in Explorer',
-  });
-  if (canceled || filePaths.length === 0) return null;
-  return filePaths[0];
+  }));
+  return filePaths[0] ?? null;
 });
 
 ipcMain.handle('explorer:readDir', async (_, dirPath: string) => {

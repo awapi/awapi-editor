@@ -14,10 +14,17 @@ vi.mock('electron', () => ({
 }));
 
 vi.mock('path', () => ({
+  dirname: (p: string) => p.slice(0, p.lastIndexOf('/')),
   join: (...parts: string[]) => parts.join('/').replace(/\/+/g, '/'),
 }));
 
 vi.mock('fs', () => ({
+  promises: {
+    stat: async (p: string) => {
+      if (!dirs.has(p) && !files.has(p)) throw new Error(`ENOENT: ${p}`);
+      return { isDirectory: () => dirs.has(p) };
+    },
+  },
   existsSync: (p: string) => files.has(p) || dirs.has(p),
   readFileSync: (p: string) => {
     const content = files.get(p);
@@ -47,6 +54,7 @@ import {
   MAX_RECENT_FILES,
   loadAppSettings,
   saveAppSettings,
+  pickOpenPaths,
   getRecentFiles,
   addRecentFile,
   removeRecentFile,
@@ -59,6 +67,30 @@ describe('session settings and recent files', () => {
     dirs.clear();
     dirs.add('/mock-userdata');
     dirs.add('/mock-docs');
+  });
+
+  it('shares the selected directory between open dialogs and preserves it on cancel', async () => {
+    const folder = vi.fn().mockResolvedValue({ canceled: false, filePaths: ['/mock-docs'] });
+    await pickOpenPaths('folder', folder);
+    expect(folder).toHaveBeenCalledWith(undefined);
+
+    const paths = ['/mock-userdata/a.txt', '/mock-userdata/b.txt'];
+    const filesDialog = vi.fn().mockResolvedValue({ canceled: false, filePaths: paths });
+    expect(await pickOpenPaths('file', filesDialog)).toEqual(paths);
+    expect(filesDialog).toHaveBeenCalledWith('/mock-docs');
+
+    const cancel = vi.fn().mockResolvedValue({ canceled: true, filePaths: [] });
+    expect(await pickOpenPaths('folder', cancel)).toEqual([]);
+    expect(cancel).toHaveBeenCalledWith('/mock-userdata');
+    expect(loadAppSettings().lastOpenDirectory).toBe('/mock-userdata');
+  });
+
+  it('uses the system default when the remembered folder no longer exists', async () => {
+    saveAppSettings({ lastOpenDirectory: '/gone' });
+    const dialog = vi.fn().mockResolvedValue({ canceled: false, filePaths: ['/mock-docs'] });
+    await pickOpenPaths('folder', dialog);
+    expect(dialog).toHaveBeenCalledWith(undefined);
+    expect(loadAppSettings().lastOpenDirectory).toBe('/mock-docs');
   });
 
   it('starts with empty recent files by default', () => {

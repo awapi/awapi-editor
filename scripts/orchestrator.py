@@ -18,6 +18,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 PLAN = Path("docs/v0.6.0-todo.md")
 PHASES = "ABV"
+FEATURE_IDS = frozenset(range(1, 41)) - {7}
 SETUP = {"scripts/orchestrator.py", "scripts/test_orchestrator.py", ".agents/skills/orchestrator/SKILL.md"}
 ROW = re.compile(
     r"^\| (\d{3}) \| (\w+) \| (\w+) \| (\w+) \| (\w+) \| ([^|\n]+) \| "
@@ -35,7 +36,7 @@ class Task:
     states: list[str]
 
     def dependencies(self):
-        if self.needs == set(range(1, 41)):
+        if self.needs == FEATURE_IDS:
             return "001-040"
         return ", ".join(f"{n:03}" for n in sorted(self.needs)) or "-"
 
@@ -57,16 +58,16 @@ def parse(text):
     for match in ROW.finditer(text):
         num, _, a, b, v, deps, key, title = match.groups()
         row = match.group()
-        needs = set(range(1, 41)) if deps == "001-040" else set() if deps == "-" else set(map(int, deps.split(",")))
+        needs = set(FEATURE_IDS) if deps == "001-040" else set() if deps == "-" else set(map(int, deps.split(",")))
         task = Task(int(num), key, title, row, needs, [a, b, v])
         if (task.number in tasks or key in keys or (a, b, v) not in valid
                 or row != task.render()):
             raise ValueError(f"Invalid or duplicate checklist entry: {num} {key}")
         tasks[task.number] = task
         keys.add(key)
-    if set(tasks) != set(range(1, 44)) or len(re.findall(r"^\| \d+", text, re.M)) != len(tasks):
-        raise ValueError("Expected exactly 43 numbered v0.6.0 tasks")
-    for n, required in {41: set(range(1, 41)), 42: {41}, 43: {42}}.items():
+    if set(tasks) != FEATURE_IDS | {41, 42, 43} or len(re.findall(r"^\| \d+", text, re.M)) != len(tasks):
+        raise ValueError("Expected v0.6.0 tasks 001..043 excluding retired task 007")
+    for n, required in {41: FEATURE_IDS, 42: {41}, 43: {42}}.items():
         if not required <= tasks[n].needs:
             raise ValueError(f"Missing release prerequisites for {n}")
     check_graph(tasks)
@@ -81,14 +82,17 @@ def check_graph(tasks):
 
 
 def schedule(tasks, first, last, defer_validation=False):
-    if first not in tasks or last not in tasks or first > last:
+    if not 1 <= first <= last <= 43:
         raise ValueError("Choose an inclusive range within 001..043")
+    selected = [tasks[n] for n in range(first, last + 1) if n in tasks]
+    if not selected:
+        raise ValueError("Task 007 was retired")
     done = {t.number for t in tasks.values() if t.states[-1] == "done"}
     if defer_validation:
         if last >= 41:
             raise ValueError("Release gates require validation")
-        done.update(n for n in range(first, last + 1) if tasks[n].states[1] == "done")
-    pending = [tasks[i] for i in range(first, last + 1) if i not in done]
+        done.update(t.number for t in selected if t.states[1] == "done")
+    pending = [t for t in selected if t.number not in done]
     result = []
     while pending:
         ready = next((t for t in pending if t.needs <= done), None)
@@ -345,7 +349,7 @@ def validate_batch(queue, context, model, directory, first, last, resume, combin
         if failed:
             raise ValueError("Validation failed or blocked: " + ", ".join(f"{n:03}" for n in sorted(failed)))
     tasks = parse(batch["plan"])
-    if all(tasks[n].states[2] == "done" for n in range(start, end + 1)):
+    if all(t.states[2] == "done" for n, t in tasks.items() if start <= n <= end):
         pending.replace(directory / f"validated-{uuid.uuid4().hex}.json")
 
 

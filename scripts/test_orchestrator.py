@@ -139,6 +139,15 @@ class OrchestratorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown dependency"):
             runner.check_graph(self.tasks)
 
+    def test_retired_task_is_skipped_without_renumbering_or_weakening_the_gate(self):
+        self.assertEqual([t.number for t in runner.schedule(self.tasks, 6, 8)], [6, 8])
+        self.assertEqual([t.number for t in runner.schedule(self.tasks, 7, 8, True)], [8])
+        self.assertEqual(self.tasks[41].needs, set(range(1, 41)) - {7})
+        with self.assertRaisesRegex(ValueError, "retired"):
+            runner.schedule(self.tasks, 7, 7)
+        with self.assertRaisesRegex(ValueError, "Expected"):
+            runner.parse(self.plan.read_text(encoding="utf-8").replace(self.tasks[8].row, ""))
+
     def test_dependencies_and_range(self):
         with self.assertRaisesRegex(ValueError, "REL-01"):
             runner.schedule(self.tasks, 1, 13)

@@ -22,6 +22,7 @@ const SHORTCUT_SECTIONS: ShortcutSection[] = [
     items: [
       { action: 'New Tab', shortcut: 'Cmd/Ctrl + N' },
       { action: 'Open File', shortcut: 'Cmd/Ctrl + O' },
+      { action: 'Quick Open (Tabs, Files & Folders)', shortcut: 'Cmd/Ctrl + Shift + E' },
       { action: 'Save', shortcut: 'Cmd/Ctrl + S' },
       { action: 'Save As', shortcut: 'Cmd/Ctrl + Shift + S' },
       { action: 'Save All', shortcut: 'Cmd/Ctrl + Shift + Alt + S' },

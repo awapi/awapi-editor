@@ -1,6 +1,7 @@
 import { useEffect, useRef, useCallback } from 'react';
 import type { EolKind } from './lineEndings';
 import type { EncodingKind } from '../../shared/encodings';
+import type { TabViewState } from '../../shared/layout';
 
 export interface SessionTab {
   id: string;
@@ -16,6 +17,8 @@ export interface SessionTab {
   encoding?: EncodingKind;
   /** Per-tab editor theme override (light/dark). Undefined = follow global theme. */
   themeOverride?: 'light' | 'dark';
+  /** Per-tab cursor and scroll reading position. */
+  viewState?: TabViewState;
 }
 
 export interface SessionData {
@@ -27,28 +30,49 @@ export interface SessionData {
 const SAVE_DEBOUNCE_MS = 800;
 
 /**
- * Auto-saves the current editor session (open tabs + active tab ID) to disk
- * via IPC whenever the tab state changes. Debounced to limit disk writes.
+ * Auto-saves the current editor session (open tabs + active tab ID + reading positions)
+ * to disk via IPC whenever the tab state or reading position version changes.
+ * Debounced to limit disk writes.
  *
  * For clean saved files (not dirty, has a filePath) the content is omitted
  * from the session so it is always re-read fresh from disk on restore.
  * For unsaved / dirty files the full content is stored so nothing is lost.
  */
 export function useSessionPersistence(
-  tabs: Array<{ id: string; title: string; filePath: string | null; content: string; isDirty?: boolean; language?: string; eol?: EolKind; encoding?: EncodingKind; themeOverride?: 'light' | 'dark' }>,
+  tabs: Array<{
+    id: string;
+    title: string;
+    filePath: string | null;
+    content: string;
+    isDirty?: boolean;
+    language?: string;
+    eol?: EolKind;
+    encoding?: EncodingKind;
+    themeOverride?: 'light' | 'dark';
+    viewState?: TabViewState;
+  }>,
   activeTabId: string | null,
-  enabled = true
+  enabled = true,
+  options?: {
+    getTabViewState?: (tabId: string) => TabViewState | undefined;
+    viewStateVersion?: number;
+  },
 ): void {
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const getTabViewStateRef = useRef(options?.getTabViewState);
+  getTabViewStateRef.current = options?.getTabViewState;
+  const viewStateVersion = options?.viewStateVersion ?? 0;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+  const tabsLengthRef = useRef(tabs.length);
+  tabsLengthRef.current = tabs.length;
+  const lastPersistedJsonRef = useRef<string | null>(null);
 
-  const persist = useCallback(() => {
-    if (!enabled) return;
-    const w = window as any;
-    if (!w.electronAPI?.saveSession) return;
-
-    const session: SessionData = {
-      activeTabId,
-      tabs: tabs.map(tab => ({
+  const buildSession = useCallback((): SessionData => ({
+    activeTabId,
+    tabs: tabs.map(tab => {
+      const viewState = getTabViewStateRef.current?.(tab.id) ?? tab.viewState;
+      return {
         id: tab.id,
         title: tab.title,
         filePath: tab.filePath,
@@ -59,21 +83,88 @@ export function useSessionPersistence(
         eol: tab.eol,
         encoding: tab.encoding,
         themeOverride: tab.themeOverride,
-      })),
-    };
+        ...(viewState ? { viewState } : {}),
+      };
+    }),
+  }), [tabs, activeTabId, viewStateVersion]);
 
-    w.electronAPI.saveSession(session);
-  }, [tabs, activeTabId, enabled]);
+  const buildSessionRef = useRef(buildSession);
+  buildSessionRef.current = buildSession;
+
+  const persist = useCallback((sync = false) => {
+    if (!enabledRef.current) return;
+    const w = window as any;
+    const saveFn = sync
+      ? (w.electronAPI?.saveSessionSync ?? w.electronAPI?.saveSession)
+      : w.electronAPI?.saveSession;
+    if (typeof saveFn !== 'function') return;
+
+    const session = buildSessionRef.current();
+    lastPersistedJsonRef.current = JSON.stringify(session);
+    saveFn(session);
+  }, []);
+
+  const flush = useCallback((sync = true) => {
+    if (!enabledRef.current) return;
+    const hadPendingTimer = saveTimerRef.current !== null;
+    if (saveTimerRef.current !== null) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    // Avoid wiping an existing session on disk if the component tears down
+    // before initial session restore has populated any tabs.
+    if (tabsLengthRef.current === 0 && lastPersistedJsonRef.current === null) {
+      return;
+    }
+    const w = window as any;
+    const saveFn = sync
+      ? (w.electronAPI?.saveSessionSync ?? w.electronAPI?.saveSession)
+      : w.electronAPI?.saveSession;
+    if (typeof saveFn !== 'function') return;
+
+    const session = buildSessionRef.current();
+    const serialized = JSON.stringify(session);
+    if (!hadPendingTimer && serialized === lastPersistedJsonRef.current) {
+      return;
+    }
+    lastPersistedJsonRef.current = serialized;
+    saveFn(session);
+  }, []);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      return;
+    }
     if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(persist, SAVE_DEBOUNCE_MS);
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      persist(false);
+    }, SAVE_DEBOUNCE_MS);
 
     return () => {
-      if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current);
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
     };
-  }, [persist]);
+  }, [buildSession, enabled, persist]);
+
+  useEffect(() => {
+    const handleWindowClose = () => {
+      flush(true);
+    };
+    window.addEventListener('beforeunload', handleWindowClose);
+    window.addEventListener('pagehide', handleWindowClose);
+    return () => {
+      window.removeEventListener('beforeunload', handleWindowClose);
+      window.removeEventListener('pagehide', handleWindowClose);
+      flush(true);
+    };
+  }, [flush]);
 }
 
 /**

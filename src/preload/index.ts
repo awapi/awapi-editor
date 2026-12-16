@@ -39,7 +39,8 @@ export const electronAPI = {
     content: string,
     eol?: 'LF' | 'CRLF',
     encoding?: EncodingKind,
-  ) => ipcRenderer.invoke('dialog:saveFile', filePath, content, eol, encoding),
+    options?: { defaultPath?: string; suggestedName?: string },
+  ) => ipcRenderer.invoke('dialog:saveFile', filePath, content, eol, encoding, options),
   confirmUnsavedChanges: (tabTitle: string) => ipcRenderer.invoke('dialog:confirmUnsavedChanges', tabTitle) as Promise<'save' | 'dont-save' | 'cancel'>,
   readFile: (
     filePath: string,
@@ -54,6 +55,7 @@ export const electronAPI = {
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
 
   saveSession: (session: unknown) => ipcRenderer.invoke('session:save', session),
+  saveSessionSync: (session: unknown): boolean => ipcRenderer.sendSync('session:saveSync', session),
   loadSession: () => ipcRenderer.invoke('session:load'),
 
   loadSettings: () => ipcRenderer.invoke('settings:load'),
@@ -77,6 +79,8 @@ export const electronAPI = {
   openDirDialog: () => ipcRenderer.invoke('settings:openDirDialog'),
   openInExplorer: (dirPath: string) => ipcRenderer.invoke('settings:openInExplorer', dirPath),
   openExplorerFolderDialog: () => ipcRenderer.invoke('explorer:openFolderDialog') as Promise<string | null>,
+  /** Record a user-initiated folder open in File -> Open Recent. */
+  addRecentFolder: (dirPath: string) => ipcRenderer.invoke('recentFolders:add', dirPath) as Promise<void>,
   readDirectory: (dirPath: string) =>
     ipcRenderer.invoke('explorer:readDir', dirPath) as Promise<
       | { ok: true; dirPath: string; name: string; entries: Array<{ name: string; path: string; isDirectory: boolean }> }
@@ -194,11 +198,32 @@ export const electronAPI = {
   onNewFile: (callback: () => void) => ipcRenderer.on('menu:new', () => callback()),
   onOpenFile: (callback: () => void) => ipcRenderer.on('menu:open', () => callback()),
   onOpenFolder: (callback: () => void) => ipcRenderer.on('menu:openFolder', () => callback()),
+  /** Quick Open modal trigger (main window only, `menu:quickOpen`). Returns an unsubscribe function. */
+  onQuickOpen: (callback: () => void) => {
+    const listener = () => callback();
+    ipcRenderer.on('menu:quickOpen', listener);
+    return () => {
+      ipcRenderer.removeListener('menu:quickOpen', listener);
+    };
+  },
+  /** Lists files under `rootDir` asynchronously for Quick Open, cancelling any prior scan for this window. */
+  listQuickOpenFiles: (rootDir: string, requestId: number) =>
+    ipcRenderer.invoke('quickOpen:listFiles', rootDir, requestId) as Promise<
+      | { ok: true; files: string[]; truncated: boolean; cancelled: boolean }
+      | { ok: false; error: string; cancelled: boolean }
+    >,
+  /** Cancels an in-flight Quick Open directory scan for this window. */
+  cancelQuickOpen: (requestId?: number) =>
+    ipcRenderer.invoke('quickOpen:cancel', requestId) as Promise<void>,
+  /** Fetches the persisted recent files and recent folders lists. */
+  getRecentEntries: () =>
+    ipcRenderer.invoke('recent:list') as Promise<{ recentFiles: string[]; recentFolders: string[] }>,
   onSaveFile: (callback: () => void) => ipcRenderer.on('menu:save', () => callback()),
   onSaveAsFile: (callback: () => void) => ipcRenderer.on('menu:saveAs', () => callback()),
   onSaveAllFiles: (callback: () => void) => ipcRenderer.on('menu:saveAll', () => callback()),
   onCloseTab: (callback: () => void) => ipcRenderer.on('menu:closeTab', () => callback()),
   onReopenClosedTab: (callback: () => void) => ipcRenderer.on('menu:reopenClosedTab', () => callback()),
+  onDuplicateTab: (callback: () => void) => ipcRenderer.on('menu:duplicateTab', () => callback()),
   onFind: (callback: () => void) => {
     const listener = () => callback();
     ipcRenderer.on('menu:find', listener);
@@ -315,11 +340,13 @@ export const electronAPI = {
     ipcRenderer.removeAllListeners('menu:new');
     ipcRenderer.removeAllListeners('menu:open');
     ipcRenderer.removeAllListeners('menu:openFolder');
+    ipcRenderer.removeAllListeners('menu:quickOpen');
     ipcRenderer.removeAllListeners('menu:save');
     ipcRenderer.removeAllListeners('menu:saveAs');
     ipcRenderer.removeAllListeners('menu:saveAll');
     ipcRenderer.removeAllListeners('menu:closeTab');
     ipcRenderer.removeAllListeners('menu:reopenClosedTab');
+    ipcRenderer.removeAllListeners('menu:duplicateTab');
     ipcRenderer.removeAllListeners('file:externalChange');
     ipcRenderer.removeAllListeners('file:externalDelete');
     ipcRenderer.removeAllListeners('menu:find');

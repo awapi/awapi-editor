@@ -57,6 +57,27 @@ task: run the new range normally, without `--resume`.
 
 ## Recovery
 
+When explicitly asked to postpone validation, preview with `--defer-validation`
+and run with `--defer-validation --analyze MODEL --build MODEL --run` (no
+`--validate`). Add `--resume` to adopt a previously built interrupted task or
+continue the same batch. Build dependencies within the range can use prior
+builds. Validation stays `todo`; no staging, commits or gate closure. Keep the
+working tree and local per-task checkpoints intact for later validation.
+
+For validation without commits, preview the original deferred range with
+`--validate-only`, then add `--validate MODEL --run`. This runs only pending
+V stages against the combined batch, records passing evidence and archives the
+batch journal on success. No staging or commits. Use `--resume` after inspecting
+an interruption; the built files must remain unchanged.
+
+When explicitly asked to combine validations, `--validate-only --combine`
+accepts a subrange of the deferred batch. Preview with
+`python scripts\orchestrator.py 003 006 --validate-only --combine`.
+Only add `--validate MODEL --run` when execution is requested. One visible
+worker shares a focused test run and typecheck, reporting evidence separately
+per task. Failed prerequisites block dependents. Tasks outside the range stay
+untouched; the batch remains pending until the full range passes.
+
 On failure stop. Identify the named tab, read the reason and check `git status`.
 Timeout, interruption or loss of the controller does **not** stop the worker.
 Confirm both have stopped before resuming. Never automatically remove a lock.

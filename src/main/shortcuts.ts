@@ -18,12 +18,18 @@ export const TOGGLE_EXPLORER_ACCELERATOR = 'CmdOrCtrl+B';
 /** Open or focus the live Markdown Preview popup window. */
 export const MARKDOWN_PREVIEW_ACCELERATOR = 'CmdOrCtrl+Shift+V';
 
+/** Quick Open (fuzzy jump across open tabs, recent files, current folder, and folders).
+ * Does not override Print (CmdOrCtrl+P), Print Preview (CmdOrCtrl+Shift+P), or Monaco commands. */
+export const QUICK_OPEN_ACCELERATOR = 'CmdOrCtrl+Shift+E';
+
 /**
  * Monaco editor keybindings that app menu accelerators must never use,
  * expressed as Electron accelerator strings.
  */
 export const MONACO_RESERVED_ACCELERATORS: readonly string[] = [
   'CmdOrCtrl+/', // Toggle Line Comment
+  'CmdOrCtrl+Shift+O', // Go to Symbol in Editor (Monaco Quick Outline)
+  'Cmd+E', // Find with Selection (macOS)
   'Cmd+G', // Find Next (macOS)
   'Cmd+Shift+G', // Find Previous (macOS)
   'F3', // Find Next (Windows/Linux)

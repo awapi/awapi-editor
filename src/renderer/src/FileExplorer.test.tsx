@@ -1405,4 +1405,140 @@ describe('FileExplorer component', () => {
       rectSpy.mockRestore();
     }
   });
+
+  it('persists sidebar width via onWidthChange and restores clamped width on remount', async () => {
+    const onWidthChange = vi.fn();
+    const { unmount } = render(
+      <ThemeProvider>
+        <FileExplorer
+          isOpen={true}
+          rootFolderPath="/workspace/awapi-editor"
+          tabs={[]}
+          activeTabId={null}
+          onSelectTab={vi.fn()}
+          onCloseTab={vi.fn()}
+          onOpenFileFromTree={vi.fn()}
+          onPickFolder={vi.fn()}
+          onCloseExplorer={vi.fn()}
+          initialWidth={280}
+          onWidthChange={onWidthChange}
+        />
+      </ThemeProvider>,
+    );
+
+    const sidebar = screen.getByTestId('file-explorer-sidebar');
+    expect(sidebar.style.width).toBe('280px');
+
+    const handle = screen.getByTestId('explorer-resize-handle');
+    fireEvent.mouseDown(handle, { clientX: 280 });
+    fireEvent.mouseMove(window, { clientX: 340 });
+    fireEvent.mouseUp(window);
+
+    expect(sidebar.style.width).toBe('340px');
+    expect(onWidthChange).toHaveBeenCalledWith(340);
+
+    unmount();
+
+    // Remount with the persisted width (and verify clamping works for out-of-range values too)
+    const remounted = render(
+      <ThemeProvider>
+        <FileExplorer
+          isOpen={true}
+          rootFolderPath="/workspace/awapi-editor"
+          tabs={[]}
+          activeTabId={null}
+          onSelectTab={vi.fn()}
+          onCloseTab={vi.fn()}
+          onOpenFileFromTree={vi.fn()}
+          onPickFolder={vi.fn()}
+          onCloseExplorer={vi.fn()}
+          initialWidth={340}
+        />
+      </ThemeProvider>,
+    );
+    expect(screen.getByTestId('file-explorer-sidebar').style.width).toBe('340px');
+    remounted.unmount();
+  });
+
+  it('restores expanded folders on remount and prunes outside-root and failing paths', async () => {
+    const onExpandedFoldersChange = vi.fn();
+    render(
+      <ThemeProvider>
+        <FileExplorer
+          isOpen={true}
+          rootFolderPath="/workspace/awapi-editor"
+          tabs={[]}
+          activeTabId={null}
+          onSelectTab={vi.fn()}
+          onCloseTab={vi.fn()}
+          onOpenFileFromTree={vi.fn()}
+          onPickFolder={vi.fn()}
+          onCloseExplorer={vi.fn()}
+          expandedFoldersByRoot={{
+            '/workspace/awapi-editor': [
+              '/workspace/awapi-editor/samples',
+              '/outside/other-project',
+              '/workspace/awapi-editor/deleted-dir',
+            ],
+          }}
+          onExpandedFoldersChange={onExpandedFoldersChange}
+        />
+      </ThemeProvider>,
+    );
+
+    // Valid nested folder is automatically expanded and its children are rendered
+    await waitFor(() => {
+      expect(screen.getByTestId('explorer-file-sample.cs')).toBeTruthy();
+    });
+
+    // Outside-root path and deleted-dir (readDirectory returns { ok: false }) are both pruned
+    await waitFor(() => {
+      expect(onExpandedFoldersChange).toHaveBeenLastCalledWith('/workspace/awapi-editor', [
+        '/workspace/awapi-editor/samples',
+      ]);
+    });
+  });
+
+  it('restores expanded folders when the workspace root is POSIX /', async () => {
+    const readDirectory = vi.fn(async (dirPath: string) => {
+      if (dirPath === '/') {
+        return {
+          ok: true,
+          entries: [{ name: 'home', path: '/home', isDirectory: true }],
+        };
+      }
+      if (dirPath === '/home') {
+        return {
+          ok: true,
+          entries: [{ name: 'notes.txt', path: '/home/notes.txt', isDirectory: false }],
+        };
+      }
+      return { ok: false, error: 'ENOENT' };
+    });
+    (window as any).electronAPI.readDirectory = readDirectory;
+    const onExpandedFoldersChange = vi.fn();
+
+    render(
+      <ThemeProvider>
+        <FileExplorer
+          isOpen={true}
+          rootFolderPath="/"
+          tabs={[]}
+          activeTabId={null}
+          onSelectTab={vi.fn()}
+          onCloseTab={vi.fn()}
+          onOpenFileFromTree={vi.fn()}
+          onPickFolder={vi.fn()}
+          onCloseExplorer={vi.fn()}
+          expandedFoldersByRoot={{ '/': ['/home'] }}
+          onExpandedFoldersChange={onExpandedFoldersChange}
+        />
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('explorer-file-notes.txt')).toBeTruthy();
+    });
+    expect(onExpandedFoldersChange).not.toHaveBeenCalled();
+  });
 });

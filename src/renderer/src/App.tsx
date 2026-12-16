@@ -10,7 +10,9 @@ import SettingsModal from './SettingsModal';
 import ShortcutsModal from './ShortcutsModal';
 import HelpModal from './HelpModal';
 import GoToLineModal from './GoToLineModal';
+import QuickOpenModal from './QuickOpenModal';
 import FindInTabsPanel, { type TabSearchMatch } from './FindInTabsPanel';
+import { normalizeQuickOpenPathKey } from '../../shared/quickOpen';
 import { applyTextOperation, type TextOperationKind } from './textOperations';
 import type { EolKind } from './lineEndings';
 import {
@@ -21,6 +23,7 @@ import {
   toEncodableContent,
 } from '../../shared/encodings';
 import { inferLanguageFromFilename } from './languages';
+import { buildDuplicateTab, canDuplicateTab } from './duplicateTab';
 import { isCsvTab } from './csv';
 import { isHtmlTab, isMarkdownTab, isPreviewableTab } from './markdown';
 import {
@@ -55,16 +58,30 @@ import TerminalPanel from './TerminalPanel';
 import { useTerminalSessions } from './useTerminalSessions';
 import { isNewTerminalShortcut, isToggleTerminalShortcut } from './terminalKeys';
 import FileExplorer, { getParentDirPath, normalizePathForCompare } from './FileExplorer';
+import { SplitSash } from './SplitSash';
 import MarkdownPreviewWindow from './MarkdownPreviewWindow';
 import GitDiffView from './GitDiffView';
 import { openGitDiffTab } from './gitDiffTabs';
 import type { GitTarget } from './gitMenu';
 import { clearPreviewScroll } from './usePreviewScrollRestore';
+import {
+  DEFAULT_EXPLORER_WIDTH,
+  DEFAULT_SPLIT_RATIO,
+  clampExplorerWidth,
+  clampScrollOffset,
+  clampTabViewState,
+  normalizeExpandedFoldersByRoot,
+  pruneExpandedFoldersForRoot,
+  resolveRestoredEditorLayout,
+  sanitizeTabViewState,
+  type EditorViewMode,
+  type ExpandedFoldersByRoot,
+  type TabViewState,
+} from '../../shared/layout';
 
 /** True when this window was opened via "Pop out to new window" (single-file view). */
 const isPopoutMode = typeof window !== 'undefined' && window.location.hash === '#popout';
 
-type EditorViewMode = 'single' | 'split' | 'diff';
 const DiffEditorComponent: React.ComponentType<any> | undefined = (MonacoReact as any).DiffEditor;
 
 interface Tab {
@@ -100,6 +117,8 @@ interface Tab {
   isPreview?: boolean;
   /** When set, the tab is a read-only Git diff of this target (opened from Source Control), not a document. */
   gitDiff?: GitTarget;
+  /** Per-document cursor and scroll reading position. */
+  viewState?: TabViewState;
 }
 
 const App: React.FC = () => {
@@ -108,6 +127,19 @@ const App: React.FC = () => {
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [secondaryTabId, setSecondaryTabId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<EditorViewMode>('single');
+  const [splitRatio, setSplitRatio] = useState<number>(DEFAULT_SPLIT_RATIO);
+  const [committedSplitRatio, setCommittedSplitRatio] = useState<number>(DEFAULT_SPLIT_RATIO);
+  const splitContainerRef = React.useRef<HTMLDivElement | null>(null);
+  const [explorerWidth, setExplorerWidth] = useState<number>(DEFAULT_EXPLORER_WIDTH);
+  const [explorerExpandedFolders, setExplorerExpandedFolders] = useState<ExpandedFoldersByRoot | undefined>(undefined);
+  const layoutSettingsReadyRef = React.useRef(false);
+  const tabViewStatesRef = React.useRef<Map<string, TabViewState>>(new Map());
+  const [viewStateVersion, setViewStateVersion] = useState<number>(0);
+  const viewStateSaveTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isRestoringPrimaryViewStateRef = React.useRef(false);
+  const isRestoringSecondaryViewStateRef = React.useRef(false);
+  const secondaryEditorDisposablesRef = React.useRef<Array<{ dispose: () => void }>>([]);
+  const effectiveSecondaryTabIdRef = React.useRef<string | null>(null);
   const [alwaysOnTop, setAlwaysOnTop] = useState<boolean>(false);
   const { preferences: editorPrefs, updatePreferences: updateEditorPrefs } = useEditorPreferences();
   const wordWrap = editorPrefs.wordWrap;
@@ -128,6 +160,7 @@ const App: React.FC = () => {
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [isHelpOpen, setIsHelpOpen] = useState(false);
   const [isGoToLineOpen, setIsGoToLineOpen] = useState(false);
+  const [isQuickOpenOpen, setIsQuickOpenOpen] = useState(false);
   const [isFindInTabsOpen, setIsFindInTabsOpen] = useState(false);
   const [isExplorerOpen, setIsExplorerOpen] = useState(false);
   // Tabs of this window that currently have their own preview popup open.
@@ -220,6 +253,27 @@ const App: React.FC = () => {
     setActiveTabId(id);
   };
 
+  const handleDuplicateTab = (tabId: string) => {
+    setTabContextMenu(null);
+    if (isPopoutMode) return;
+    const currentTabs = tabsRef.current;
+    const source = currentTabs.find(t => t.id === tabId);
+    if (!source || !canDuplicateTab(source)) return;
+
+    const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+    const duplicated = buildDuplicateTab(
+      source,
+      currentTabs.map(t => t.title),
+      id,
+    );
+    setTabs(prev => {
+      const idx = prev.findIndex(t => t.id === tabId);
+      if (idx === -1) return [...prev, duplicated];
+      return [...prev.slice(0, idx + 1), duplicated, ...prev.slice(idx + 1)];
+    });
+    setActiveTabId(id);
+  };
+
   /**
    * Warns before saving content that the tab's encoding can't represent
    * (those characters would be written as `?`). Resolves true to proceed.
@@ -245,8 +299,15 @@ const App: React.FC = () => {
   ): Promise<string | null> => {
     if (!(await confirmLossySave(w, tab))) return null;
     const eol = tab.eol ?? 'LF';
-    if (tab.encoding && tab.encoding !== DEFAULT_ENCODING) {
-      return w.electronAPI.saveFileDialog(filePathOverride, tab.content, eol, tab.encoding);
+    const encoding = tab.encoding && tab.encoding !== DEFAULT_ENCODING ? tab.encoding : undefined;
+    if (filePathOverride === null) {
+      const saveOptions = tab.filePath
+        ? { defaultPath: tab.filePath, suggestedName: tab.title }
+        : { suggestedName: tab.title };
+      return w.electronAPI.saveFileDialog(null, tab.content, eol, encoding, saveOptions);
+    }
+    if (encoding) {
+      return w.electronAPI.saveFileDialog(filePathOverride, tab.content, eol, encoding);
     }
     return w.electronAPI.saveFileDialog(filePathOverride, tab.content, eol);
   };
@@ -330,10 +391,16 @@ const App: React.FC = () => {
 
   useEffect(() => {
     return () => {
+      if (viewStateSaveTimerRef.current !== null) {
+        clearTimeout(viewStateSaveTimerRef.current);
+        viewStateSaveTimerRef.current = null;
+      }
       editorDisposablesRef.current.forEach(d => d.dispose());
       editorDisposablesRef.current = [];
       secondaryEditorDisposableRef.current?.dispose();
       secondaryEditorDisposableRef.current = null;
+      secondaryEditorDisposablesRef.current.forEach(d => d.dispose());
+      secondaryEditorDisposablesRef.current = [];
       diffEditorDisposableRef.current?.dispose();
       diffEditorDisposableRef.current = null;
       diffEditorModelDisposableRef.current?.dispose();
@@ -341,11 +408,38 @@ const App: React.FC = () => {
     };
   }, []);
 
-  // Auto-save session whenever tabs or active tab changes (disabled in popout windows)
+  const getTabViewState = React.useCallback((tabId: string): TabViewState | undefined => {
+    const cached = tabViewStatesRef.current.get(tabId);
+    if (cached) return cached;
+    const editor =
+      tabId === activeTabIdRef.current && !isRestoringPrimaryViewStateRef.current
+        ? editorRef.current
+        : tabId === effectiveSecondaryTabIdRef.current && !isRestoringSecondaryViewStateRef.current
+          ? secondaryEditorRef.current
+          : null;
+    if (!editor) return undefined;
+    const position = editor.getPosition?.();
+    if (!position || !Number.isFinite(position.lineNumber) || !Number.isFinite(position.column)) {
+      return undefined;
+    }
+    const scrollTop = typeof editor.getScrollTop === 'function' ? editor.getScrollTop() : 0;
+    const scrollLeft = typeof editor.getScrollLeft === 'function' ? editor.getScrollLeft() : 0;
+    return sanitizeTabViewState({
+      line: position.lineNumber,
+      column: position.column,
+      scrollTop,
+      scrollLeft,
+    });
+  }, []);
+
+  // Auto-save session whenever tabs, active tab, or reading position changes (disabled in popout windows)
   // Git diff tabs are transient views and are not restored on the next launch.
   const persistedTabs = React.useMemo(() => tabs.filter(t => !t.gitDiff), [tabs]);
   const persistedActiveTabId = persistedTabs.some(t => t.id === activeTabId) ? activeTabId : (persistedTabs[0]?.id ?? null);
-  useSessionPersistence(persistedTabs, persistedActiveTabId, !isPopoutMode);
+  useSessionPersistence(persistedTabs, persistedActiveTabId, !isPopoutMode, {
+    getTabViewState,
+    viewStateVersion,
+  });
 
   // Open files and their encodings, serialized so the watch-sync effect only
   // re-runs when a path or encoding actually changes (not on every keystroke).
@@ -388,6 +482,45 @@ const App: React.FC = () => {
     void w.electronAPI?.setSidebarPanelVisibility?.(sidebarPanelVisibility);
   }, [sidebarPanelVisibility, sidebarPanelsReady]);
 
+  // Persist split/diff pane layout (view mode, secondary tab, and committed split proportion)
+  useEffect(() => {
+    if (isPopoutMode || !layoutSettingsReadyRef.current) return;
+    const w = window as any;
+    w.electronAPI?.saveSettings?.({
+      editorLayout: {
+        viewMode,
+        secondaryTabId: viewMode === 'single' ? null : (secondaryTabId ?? null),
+        splitRatio: committedSplitRatio,
+      },
+    });
+  }, [viewMode, secondaryTabId, committedSplitRatio]);
+
+  const handleExplorerWidthChange = React.useCallback((nextWidth: number) => {
+    const clamped = clampExplorerWidth(nextWidth);
+    setExplorerWidth(clamped);
+    if (!isPopoutMode) {
+      (window as any).electronAPI?.saveSettings?.({ explorerWidth: clamped });
+    }
+  }, []);
+
+  const handleExpandedFoldersChange = React.useCallback((rootPath: string, expandedPaths: string[]) => {
+    const normRoot = normalizePathForCompare(rootPath);
+    if (!normRoot) return;
+    setExplorerExpandedFolders(prev => {
+      const next: ExpandedFoldersByRoot = { ...(prev ?? {}) };
+      const pruned = pruneExpandedFoldersForRoot(expandedPaths, rootPath);
+      if (pruned.length === 0) {
+        delete next[normRoot];
+      } else {
+        next[normRoot] = pruned;
+      }
+      if (!isPopoutMode) {
+        (window as any).electronAPI?.saveSettings?.({ explorerExpandedFolders: next });
+      }
+      return next;
+    });
+  }, []);
+
   /** Applies a sidebar open/panel-visibility transition (see explorerVisibility.ts). */
   const applyExplorerVisibility = React.useCallback((next: ExplorerVisibilityState) => {
     setIsExplorerOpen(next.explorerOpen);
@@ -408,6 +541,14 @@ const App: React.FC = () => {
     setExplorerFolderPath(dirPath);
     setIsExplorerOpen(true);
     setSidebarPanelVisibility(revealFolderTree);
+  }, []);
+
+  const handleRecordRecentFolder = React.useCallback((dirPath: string) => {
+    if (!dirPath) return;
+    const w = window as any;
+    Promise.resolve(w.electronAPI?.addRecentFolder?.(dirPath)).catch((err: unknown) => {
+      console.error('Failed to record recent folder:', err);
+    });
   }, []);
 
   const handleToggleFavoriteFolder = React.useCallback((dirPath: string) => {
@@ -434,6 +575,70 @@ const App: React.FC = () => {
       console.error('Failed to open folder in Explorer:', err);
     }
   }, [revealExplorerFolder]);
+
+  /**
+   * Opens a file path in a tab, activating an existing tab if already open.
+   * Returns `null` on success or an error message if the file could not be read.
+   */
+  const openFileByPath = React.useCallback(
+    async (
+      filePath: string,
+      options?: { trackRecent?: boolean },
+    ): Promise<string | null> => {
+      const w = window as any;
+      if (!filePath || !w.electronAPI?.readFile) {
+        return 'Could not open file.';
+      }
+      const targetKey = normalizeQuickOpenPathKey(filePath);
+      const existingTab = tabsRef.current.find(
+        (t: Tab) => t.filePath && normalizeQuickOpenPathKey(t.filePath) === targetKey,
+      );
+      if (existingTab) {
+        setActiveTabId(existingTab.id);
+        return null;
+      }
+      try {
+        const result = options
+          ? await w.electronAPI.readFile(filePath, options)
+          : await w.electronAPI.readFile(filePath);
+        if (!result) {
+          return 'Could not open file. It may have been moved, deleted, or is unreadable.';
+        }
+        const postAwaitKey = normalizeQuickOpenPathKey(result.filePath);
+        const postAwaitExisting = tabsRef.current.find(
+          (t: Tab) => t.filePath && normalizeQuickOpenPathKey(t.filePath) === postAwaitKey,
+        );
+        if (postAwaitExisting) {
+          setActiveTabId(postAwaitExisting.id);
+          return null;
+        }
+        const fileName = result.filePath.split(/[\\/]/).pop() || result.filePath;
+        const id = `tab-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+        setTabs(prev => [
+          ...prev,
+          {
+            id,
+            title: fileName,
+            filePath: result.filePath,
+            content: result.content,
+            isDirty: false,
+            savedContent: result.content,
+            eol: result.eol,
+            encoding: result.encoding ?? DEFAULT_ENCODING,
+            byteSize: result.byteSize,
+          },
+        ]);
+        setActiveTabId(id);
+        return null;
+      } catch (e) {
+        console.error('Error opening file by path', e);
+        return 'Could not open file. It may have been moved, deleted, or is unreadable.';
+      }
+    },
+    [],
+  );
+  const openFileByPathRef = React.useRef(openFileByPath);
+  openFileByPathRef.current = openFileByPath;
 
   const pinTab = React.useCallback((tabId: string) => {
     setTabs(prev =>
@@ -624,6 +829,8 @@ const App: React.FC = () => {
       (async () => {
         const w = window as any;
         let sessionRestored = false;
+        let restoredTabIds: string[] = [];
+        let restoredActiveId: string | null = null;
 
         if (w.electronAPI) {
           try {
@@ -632,6 +839,10 @@ const App: React.FC = () => {
               // Re-read clean saved files from disk so we always get fresh content
               const restoredTabs = await Promise.all(
                 session.tabs.map(async (saved: SessionTab) => {
+                  const savedViewState = sanitizeTabViewState(saved.viewState);
+                  if (savedViewState) {
+                    tabViewStatesRef.current.set(saved.id, savedViewState);
+                  }
                   if (saved.filePath && !saved.isDirty) {
                     try {
                       const fileData = await w.electronAPI.readFile(saved.filePath);
@@ -643,6 +854,7 @@ const App: React.FC = () => {
                           encoding: fileData.encoding ?? saved.encoding ?? DEFAULT_ENCODING,
                           savedContent: fileData.content,
                           byteSize: fileData.byteSize,
+                          ...(savedViewState ? { viewState: savedViewState } : {}),
                         };
                       }
                     } catch {
@@ -653,6 +865,7 @@ const App: React.FC = () => {
                     ...saved,
                     eol: saved.eol ?? 'LF',
                     encoding: saved.encoding ?? DEFAULT_ENCODING,
+                    ...(savedViewState ? { viewState: savedViewState } : {}),
                   };
                 })
               );
@@ -661,6 +874,8 @@ const App: React.FC = () => {
                 ? session.activeTabId
                 : restoredTabs[0]?.id ?? null;
               setActiveTabId(validActiveId);
+              restoredTabIds = restoredTabs.map((t: SessionTab) => t.id);
+              restoredActiveId = validActiveId;
               sessionRestored = true;
             }
           } catch (e) {
@@ -672,7 +887,7 @@ const App: React.FC = () => {
           addNewTab();
         }
 
-        // Restore persisted File Explorer folder, visibility, and favorite folders from settings
+        // Restore persisted File Explorer folder, visibility, width, expanded folders, favorite folders, and split layout
         if (w.electronAPI?.loadSettings) {
           try {
             const settings = await w.electronAPI.loadSettings();
@@ -681,6 +896,22 @@ const App: React.FC = () => {
                 setFavoriteFolders(
                   settings.favoriteFolders.filter((p: unknown): p is string => typeof p === 'string' && p.length > 0),
                 );
+              }
+              if (settings.explorerWidth !== undefined) {
+                setExplorerWidth(clampExplorerWidth(settings.explorerWidth));
+              }
+              setExplorerExpandedFolders(normalizeExpandedFoldersByRoot(settings.explorerExpandedFolders));
+              if (settings.editorLayout !== undefined) {
+                const resolvedLayout = resolveRestoredEditorLayout(
+                  settings.editorLayout,
+                  restoredTabIds,
+                  restoredActiveId,
+                  { diffSupported: !!DiffEditorComponent },
+                );
+                setSplitRatio(resolvedLayout.splitRatio);
+                setCommittedSplitRatio(resolvedLayout.splitRatio);
+                setSecondaryTabId(resolvedLayout.secondaryTabId);
+                setViewMode(resolvedLayout.viewMode);
               }
               if (!explorerOverriddenByArgsRef.current) {
                 if (typeof settings.explorerFolderPath === 'string' && settings.explorerFolderPath) {
@@ -700,6 +931,8 @@ const App: React.FC = () => {
             // ignore settings load error
           }
         }
+        setExplorerExpandedFolders(prev => prev ?? {});
+        layoutSettingsReadyRef.current = true;
         explorerSettingsReadyRef.current = true;
         setSidebarPanelsReady(true);
       })();
@@ -915,6 +1148,13 @@ const App: React.FC = () => {
         reopenClosedTab();
       });
 
+      w.electronAPI.onDuplicateTab?.(() => {
+        const active = activeTabIdRef.current;
+        if (active) {
+          handleDuplicateTab(active);
+        }
+      });
+
       w.electronAPI.onFind(() => {
         if (isActiveTabPreviewOnlyRef.current) {
           setPreviewFindRequest(n => n + 1);
@@ -966,6 +1206,12 @@ const App: React.FC = () => {
       w.electronAPI.onOpenFolder?.(() => {
         if (!isPopoutMode) {
           void handlePickExplorerFolder();
+        }
+      });
+
+      w.electronAPI.onQuickOpen?.(() => {
+        if (!isPopoutMode) {
+          setIsQuickOpenOpen(true);
         }
       });
 
@@ -1123,32 +1369,7 @@ const App: React.FC = () => {
       }
 
       w.electronAPI.onOpenFileFromArgs(async (filePath: string) => {
-        try {
-          const existingTab = tabsRef.current.find((t: Tab) => t.filePath === filePath);
-          if (existingTab) {
-            setActiveTabId(existingTab.id);
-            return;
-          }
-          const result = await w.electronAPI.readFile(filePath);
-          if (result) {
-            const fileName = filePath.split(/[\\/]/).pop() || filePath;
-            const id = `tab-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-            setTabs(prev => [...prev, {
-              id,
-              title: fileName,
-              filePath: result.filePath,
-              content: result.content,
-              isDirty: false,
-              savedContent: result.content,
-              eol: result.eol,
-              encoding: result.encoding ?? DEFAULT_ENCODING,
-              byteSize: result.byteSize,
-            }]);
-            setActiveTabId(id);
-          }
-        } catch (e) {
-          console.error('Error opening file from args', e);
-        }
+        await openFileByPathRef.current(filePath);
       });
 
       w.electronAPI.onOpenFolderFromArgs?.((dirPath: string) => {
@@ -1408,6 +1629,7 @@ const App: React.FC = () => {
     pushClosedTabs(closedSnapshots);
 
     closedIds.forEach(clearPreviewScroll);
+    closedIds.forEach(id => tabViewStatesRef.current.delete(id));
     const remaining = tabsRef.current.filter(t => !closedIds.includes(t.id));
     setTabs(remaining);
 
@@ -1494,6 +1716,7 @@ const App: React.FC = () => {
     const dir = getParentDirPath(tab.filePath);
     if (!dir) return;
     revealExplorerFolder(dir);
+    handleRecordRecentFolder(dir);
   };
 
   // Terminals open in the file's folder, or the home folder for unsaved tabs.
@@ -1596,6 +1819,7 @@ const App: React.FC = () => {
     secondaryTabId && tabs.some(t => t.id === secondaryTabId)
       ? secondaryTabId
       : (tabs.find(t => t.id !== activeTabId)?.id ?? activeTabId ?? null);
+  effectiveSecondaryTabIdRef.current = effectiveSecondaryTabId;
   const secondaryTab = tabs.find(t => t.id === effectiveSecondaryTabId);
   diffModifiedTabIdRef.current = secondaryTab?.id ?? null;
 
@@ -1941,16 +2165,204 @@ const App: React.FC = () => {
     syncEditorIndentationIfNeeded,
   ]);
 
+  const scheduleViewStatePersistence = React.useCallback(() => {
+    if (isPopoutMode) return;
+    if (viewStateSaveTimerRef.current !== null) {
+      clearTimeout(viewStateSaveTimerRef.current);
+    }
+    viewStateSaveTimerRef.current = setTimeout(() => {
+      viewStateSaveTimerRef.current = null;
+      setViewStateVersion(v => v + 1);
+    }, 300);
+  }, []);
+
+  const captureEditorViewState = React.useCallback((
+    editor: any,
+    tabId: string | null,
+    overrides?: {
+      position?: { lineNumber: number; column: number };
+      scrollTop?: number;
+      scrollLeft?: number;
+    },
+  ) => {
+    if (!editor || !tabId || isPopoutMode) return;
+    const prev = tabViewStatesRef.current.get(tabId);
+    const hasScrollOverride = overrides?.scrollTop !== undefined || overrides?.scrollLeft !== undefined;
+    const position =
+      overrides?.position ??
+      (hasScrollOverride && prev
+        ? { lineNumber: prev.line, column: prev.column }
+        : editor.getPosition?.());
+    if (!position || !Number.isFinite(position.lineNumber) || !Number.isFinite(position.column)) return;
+    const scrollTop =
+      overrides?.scrollTop !== undefined
+        ? overrides.scrollTop
+        : (overrides?.position && prev
+            ? prev.scrollTop
+            : (typeof editor.getScrollTop === 'function' ? editor.getScrollTop() : 0));
+    const scrollLeft =
+      overrides?.scrollLeft !== undefined
+        ? overrides.scrollLeft
+        : (overrides?.position && prev
+            ? prev.scrollLeft
+            : (typeof editor.getScrollLeft === 'function' ? editor.getScrollLeft() : 0));
+    const next = sanitizeTabViewState({
+      line: position.lineNumber,
+      column: position.column,
+      scrollTop,
+      scrollLeft,
+    });
+    if (!next) return;
+    if (
+      prev &&
+      prev.line === next.line &&
+      prev.column === next.column &&
+      prev.scrollTop === next.scrollTop &&
+      prev.scrollLeft === next.scrollLeft
+    ) {
+      return;
+    }
+    tabViewStatesRef.current.set(tabId, next);
+    scheduleViewStatePersistence();
+  }, [scheduleViewStatePersistence]);
+
+  const restoreEditorViewState = React.useCallback((editor: any, tabId: string | null, isPrimary: boolean): boolean => {
+    if (!editor || !tabId || isPopoutMode) return false;
+    if (isPrimary && pendingJumpRef.current) return false;
+    const saved = tabViewStatesRef.current.get(tabId);
+    if (!saved) return false;
+
+    const model = editor.getModel?.();
+    const lineCount = typeof model?.getLineCount === 'function' ? model.getLineCount() : undefined;
+    const clamped =
+      lineCount !== undefined
+        ? clampTabViewState(saved, lineCount, (line) =>
+            typeof model?.getLineMaxColumn === 'function'
+              ? model.getLineMaxColumn(line)
+              : Number.MAX_SAFE_INTEGER,
+          )
+        : {
+            lineNumber: saved.line,
+            column: saved.column,
+            scrollTop: saved.scrollTop,
+            scrollLeft: saved.scrollLeft,
+          };
+
+    const clampScrollTopForEditor = (targetScrollTop: number): number => {
+      if (typeof editor.getScrollHeight !== 'function' || typeof editor.getLayoutInfo !== 'function') {
+        return targetScrollTop;
+      }
+      return clampScrollOffset(targetScrollTop, editor.getScrollHeight(), editor.getLayoutInfo()?.height);
+    };
+
+    const clampScrollLeftForEditor = (targetScrollLeft: number): number => {
+      if (typeof editor.getScrollWidth !== 'function' || typeof editor.getLayoutInfo !== 'function') {
+        return targetScrollLeft;
+      }
+      const layoutInfo = editor.getLayoutInfo();
+      const viewportWidth =
+        typeof layoutInfo?.contentWidth === 'number' &&
+        Number.isFinite(layoutInfo.contentWidth) &&
+        layoutInfo.contentWidth > 0
+          ? layoutInfo.contentWidth
+          : layoutInfo?.width;
+      return clampScrollOffset(targetScrollLeft, editor.getScrollWidth(), viewportWidth);
+    };
+
+    const initialScrollTop = clampScrollTopForEditor(clamped.scrollTop);
+    const initialScrollLeft = clampScrollLeftForEditor(clamped.scrollLeft);
+    const guardRef = isPrimary ? isRestoringPrimaryViewStateRef : isRestoringSecondaryViewStateRef;
+    guardRef.current = true;
+    try {
+      if (typeof editor.setPosition === 'function') {
+        editor.setPosition({ lineNumber: clamped.lineNumber, column: clamped.column });
+      }
+      if (typeof editor.setScrollTop === 'function') {
+        editor.setScrollTop(initialScrollTop);
+      }
+      if (typeof editor.setScrollLeft === 'function') {
+        editor.setScrollLeft(initialScrollLeft);
+      }
+    } finally {
+      guardRef.current = false;
+    }
+
+    const recordRestoredViewState = (scrollTop: number, scrollLeft: number) => {
+      tabViewStatesRef.current.set(tabId, {
+        line: clamped.lineNumber,
+        column: clamped.column,
+        scrollTop,
+        scrollLeft,
+      });
+      if (
+        clamped.lineNumber !== saved.line ||
+        clamped.column !== saved.column ||
+        scrollTop !== saved.scrollTop ||
+        scrollLeft !== saved.scrollLeft
+      ) {
+        scheduleViewStatePersistence();
+      }
+    };
+
+    // Re-apply scroll offsets after Monaco layout so tall/shortened files settle cleanly.
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        const currentTabId = isPrimary ? activeTabIdRef.current : effectiveSecondaryTabIdRef.current;
+        if (currentTabId !== tabId) return;
+        const settledScrollTop = clampScrollTopForEditor(clamped.scrollTop);
+        const settledScrollLeft = clampScrollLeftForEditor(clamped.scrollLeft);
+        guardRef.current = true;
+        try {
+          if (typeof editor.setScrollTop === 'function') editor.setScrollTop(settledScrollTop);
+          if (typeof editor.setScrollLeft === 'function') editor.setScrollLeft(settledScrollLeft);
+        } finally {
+          guardRef.current = false;
+        }
+        recordRestoredViewState(settledScrollTop, settledScrollLeft);
+      });
+    }
+
+    recordRestoredViewState(initialScrollTop, initialScrollLeft);
+    if (isPrimary) {
+      setCursorPosition({ line: clamped.lineNumber, column: clamped.column });
+    }
+    return true;
+  }, [scheduleViewStatePersistence]);
+
   const handleSecondaryEditorMount = (editor: any) => {
     secondaryEditorDisposableRef.current?.dispose();
     secondaryEditorDisposableRef.current = null;
+    secondaryEditorDisposablesRef.current.forEach(d => d.dispose());
+    secondaryEditorDisposablesRef.current = [];
     secondaryEditorRef.current = editor;
     syncEditorIndentationIfNeeded(editor);
+    restoreEditorViewState(editor, effectiveSecondaryTabIdRef.current, false);
+
     const modelDisposable = editor?.onDidChangeModel?.(() => {
       syncEditorIndentationIfNeeded(editor);
+      restoreEditorViewState(editor, effectiveSecondaryTabIdRef.current, false);
     });
     if (modelDisposable) {
       secondaryEditorDisposableRef.current = modelDisposable;
+    }
+    const cursorDisposable = editor?.onDidChangeCursorPosition?.((event: any) => {
+      if (!isRestoringSecondaryViewStateRef.current) {
+        captureEditorViewState(editor, effectiveSecondaryTabIdRef.current, { position: event?.position });
+      }
+    });
+    if (cursorDisposable) {
+      secondaryEditorDisposablesRef.current.push(cursorDisposable);
+    }
+    const scrollDisposable = editor?.onDidScrollChange?.((event: any) => {
+      if (!isRestoringSecondaryViewStateRef.current) {
+        captureEditorViewState(editor, effectiveSecondaryTabIdRef.current, {
+          scrollTop: event?.scrollTop,
+          scrollLeft: event?.scrollLeft,
+        });
+      }
+    });
+    if (scrollDisposable) {
+      secondaryEditorDisposablesRef.current.push(scrollDisposable);
     }
   };
 
@@ -2009,7 +2421,8 @@ const App: React.FC = () => {
     editor.revealLineInCenter?.(lineNumber);
     editor.focus?.();
     setCursorPosition({ line: lineNumber, column });
-  }, []);
+    captureEditorViewState(editor, activeTabIdRef.current, { position: { lineNumber, column } });
+  }, [captureEditorViewState]);
 
   /**
    * Mount handler for the editor that shows the active tab (single view, the
@@ -2024,22 +2437,41 @@ const App: React.FC = () => {
 
     const modelDisposable = editor.onDidChangeModel?.(() => {
       syncEditorIndentationIfNeeded(editor);
+      restoreEditorViewState(editor, activeTabIdRef.current, true);
     });
     if (modelDisposable) {
       editorDisposablesRef.current.push(modelDisposable);
     }
 
-    const position = editor.getPosition?.();
-    if (position) {
-      setCursorPosition({ line: position.lineNumber, column: position.column });
+    const restored = restoreEditorViewState(editor, activeTabIdRef.current, true);
+    if (!restored) {
+      const position = editor.getPosition?.();
+      if (position) {
+        setCursorPosition({ line: position.lineNumber, column: position.column });
+      }
     }
     updateSelectionSummary(editor);
 
     const cursorDisposable = editor.onDidChangeCursorPosition?.((event: any) => {
       setCursorPosition({ line: event.position.lineNumber, column: event.position.column });
+      if (!isRestoringPrimaryViewStateRef.current) {
+        captureEditorViewState(editor, activeTabIdRef.current, { position: event?.position });
+      }
     });
     if (cursorDisposable) {
       editorDisposablesRef.current.push(cursorDisposable);
+    }
+
+    const scrollDisposable = editor.onDidScrollChange?.((event: any) => {
+      if (!isRestoringPrimaryViewStateRef.current) {
+        captureEditorViewState(editor, activeTabIdRef.current, {
+          scrollTop: event?.scrollTop,
+          scrollLeft: event?.scrollLeft,
+        });
+      }
+    });
+    if (scrollDisposable) {
+      editorDisposablesRef.current.push(scrollDisposable);
     }
 
     const selectionDisposable = editor.onDidChangeCursorSelection?.(() => {
@@ -2211,11 +2643,16 @@ const App: React.FC = () => {
           onPickFolder={() => { void handlePickExplorerFolder(); }}
           onCloseExplorer={() => setIsExplorerOpen(false)}
           onChangeRootFolder={setExplorerFolderPath}
+          onRecordRecentFolder={handleRecordRecentFolder}
           favoriteFolders={favoriteFolders}
           onToggleFavoriteFolder={handleToggleFavoriteFolder}
           onItemRenamed={handleExplorerItemRenamed}
           onItemDeleted={handleExplorerItemDeleted}
           refreshToken={explorerRefreshToken}
+          initialWidth={explorerWidth}
+          onWidthChange={handleExplorerWidthChange}
+          expandedFoldersByRoot={explorerExpandedFolders}
+          onExpandedFoldersChange={handleExpandedFoldersChange}
         />
       )}
 
@@ -2645,16 +3082,17 @@ const App: React.FC = () => {
             </div>
           ) : !isPopoutMode && viewMode === 'split' && secondaryTab ? (
             <div
+              ref={splitContainerRef}
               data-testid="split-view-container"
+              data-split-ratio={splitRatio.toFixed(4)}
               style={{ display: 'flex', width: '100%', height: '100%' }}
             >
               <div
                 data-testid="split-left-pane"
                 style={{
-                  flex: 1,
+                  flex: `0 0 calc(${splitRatio * 100}% - 2px)`,
                   minWidth: 0,
                   height: '100%',
-                  borderRight: `1px solid ${colors.tabHover}`,
                 }}
               >
                 {isActiveTabImagePreview ? (
@@ -2686,6 +3124,15 @@ const App: React.FC = () => {
                   />
                 )}
               </div>
+              <SplitSash
+                ratio={splitRatio}
+                containerRef={splitContainerRef}
+                onChange={setSplitRatio}
+                onCommit={(nextRatio) => {
+                  setSplitRatio(nextRatio);
+                  setCommittedSplitRatio(nextRatio);
+                }}
+              />
               <div
                 data-testid="split-right-pane"
                 style={{ flex: 1, minWidth: 0, height: '100%' }}
@@ -2906,6 +3353,40 @@ const App: React.FC = () => {
         onGoToLine={handleGoToLine}
         onClose={() => setIsGoToLineOpen(false)}
       />
+      {!isPopoutMode && (
+        <QuickOpenModal
+          isOpen={isQuickOpenOpen}
+          tabs={tabs.map(t => ({
+            id: t.id,
+            title: t.title,
+            filePath: t.filePath,
+            isDirty: t.isDirty,
+          }))}
+          activeTabId={activeTabId}
+          explorerFolderPath={explorerFolderPath}
+          favoriteFolders={favoriteFolders}
+          onSelectTab={tabId => {
+            setActiveTabId(tabId);
+            setIsQuickOpenOpen(false);
+          }}
+          onSelectFile={async filePath => {
+            const err = await openFileByPath(filePath, { trackRecent: true });
+            if (!err) {
+              setIsQuickOpenOpen(false);
+            }
+            return err;
+          }}
+          onSelectFolder={dirPath => {
+            revealExplorerFolder(dirPath);
+            handleRecordRecentFolder(dirPath);
+            setIsQuickOpenOpen(false);
+          }}
+          onClose={() => setIsQuickOpenOpen(false)}
+          onRestoreFallbackFocus={() => {
+            editorRef.current?.focus?.();
+          }}
+        />
+      )}
 
       {/* Tab context menu */}
       {tabContextMenu && (
@@ -2953,6 +3434,31 @@ const App: React.FC = () => {
               <span>Pop out to new window</span>
               <span style={{ opacity: 0.45, fontSize: '11px', flexShrink: 0 }}>Ctrl+Shift+N</span>
             </div>
+            {(() => {
+              const target = tabs.find(t => t.id === tabContextMenu.tabId);
+              const duplicatable = canDuplicateTab(target);
+              return (
+                <div
+                  role="menuitem"
+                  aria-disabled={!duplicatable}
+                  data-testid="tab-context-duplicate"
+                  onClick={() => { if (duplicatable) handleDuplicateTab(tabContextMenu.tabId); }}
+                  onMouseEnter={e => { if (duplicatable) (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover; }}
+                  onMouseLeave={e => { (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent'; }}
+                  style={{
+                    padding: '7px 16px',
+                    cursor: duplicatable ? 'pointer' : 'not-allowed',
+                    fontSize: '13px',
+                    color: colors.foreground,
+                    opacity: duplicatable ? 1 : 0.45,
+                    backgroundColor: 'transparent',
+                  }}
+                  title={duplicatable ? undefined : 'Git diff and raster image tabs cannot be duplicated'}
+                >
+                  Duplicate Tab
+                </div>
+              );
+            })()}
             {(() => {
               const target = tabs.find(t => t.id === tabContextMenu.tabId);
               const targetLang =

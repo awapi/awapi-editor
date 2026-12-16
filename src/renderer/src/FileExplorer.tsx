@@ -37,8 +37,19 @@ import {
   sidebarRowStyle,
 } from './sidebarPanels';
 import { DEFAULT_SIDEBAR_PANEL_VISIBILITY, SIDEBAR_PANEL_MENU_LABELS } from '../../shared/sidebarPanels';
+import {
+  DEFAULT_EXPLORER_WIDTH,
+  MIN_EXPLORER_WIDTH,
+  MAX_EXPLORER_WIDTH,
+  clampExplorerWidth,
+  normalizePathForCompare,
+  pruneExpandedFoldersForRoot,
+  type ExpandedFoldersByRoot,
+} from '../../shared/layout';
 import type { GitMenuAction, GitTarget } from './gitMenu';
 import { isHtmlTab, isPreviewableTab } from './markdown';
+
+export { normalizePathForCompare };
 
 export interface ExplorerEntry {
   name: string;
@@ -70,6 +81,8 @@ interface FileExplorerProps {
   onCloseExplorer: () => void;
   /** Switches the File Explorer root to `dirPath` on the same instance. */
   onChangeRootFolder?: (dirPath: string) => void;
+  /** Records an explicit folder open (favorite click or "Open Folder as Root") in Open Recent. */
+  onRecordRecentFolder?: (dirPath: string) => void;
   /** Bookmarked / favorite folder paths shown in the Favorites section. */
   favoriteFolders?: string[];
   /** Adds or removes `dirPath` from the user's favorite folders. */
@@ -93,11 +106,19 @@ interface FileExplorerProps {
    * headers offer no "Hide" item.
    */
   onHidePanel?: (id: SidebarPanelId) => void;
+  /** Persisted sidebar width in pixels (clamped to MIN/MAX on load). */
+  initialWidth?: number;
+  /** Called when the user finishes resizing (or resets) the sidebar width. */
+  onWidthChange?: (width: number) => void;
+  /** Persisted expanded folder paths keyed by normalized root folder path. */
+  expandedFoldersByRoot?: ExpandedFoldersByRoot;
+  /** Called when the expanded folder set for `rootFolderPath` changes (or stale paths are pruned). */
+  onExpandedFoldersChange?: (rootFolderPath: string, expandedPaths: string[]) => void;
 }
 
-const DEFAULT_WIDTH = 240;
-const MIN_WIDTH = 160;
-const MAX_WIDTH = 520;
+const DEFAULT_WIDTH = DEFAULT_EXPLORER_WIDTH;
+const MIN_WIDTH = MIN_EXPLORER_WIDTH;
+const MAX_WIDTH = MAX_EXPLORER_WIDTH;
 /** Default maximum height of the Open Editors list before it scrolls internally (~7 rows). */
 export const OPEN_EDITORS_MAX_HEIGHT = 180;
 /** Default maximum height of the Favorites list before it scrolls internally (~6 rows). */
@@ -178,11 +199,6 @@ export function clampMenuPosition(
     x: Math.max(MENU_EDGE_MARGIN, Math.min(x, maxX)),
     y: Math.max(MENU_EDGE_MARGIN, Math.min(y, maxY)),
   };
-}
-
-/** Normalizes slashes and trailing separators for cross-platform path comparisons. */
-export function normalizePathForCompare(p: string): string {
-  return p.replace(/\\/g, '/').replace(/\/+$/, '');
 }
 
 /** Extracts the basename of a directory or file path. */
@@ -274,6 +290,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   onPickFolder,
   onCloseExplorer,
   onChangeRootFolder,
+  onRecordRecentFolder,
   favoriteFolders = [],
   onToggleFavoriteFolder,
   onItemRenamed,
@@ -281,9 +298,13 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   refreshToken = 0,
   panelVisibility = DEFAULT_SIDEBAR_PANEL_VISIBILITY,
   onHidePanel,
+  initialWidth,
+  onWidthChange,
+  expandedFoldersByRoot,
+  onExpandedFoldersChange,
 }) => {
   const { currentTheme, colors } = useTheme();
-  const [width, setWidth] = useState<number>(DEFAULT_WIDTH);
+  const [width, setWidth] = useState<number>(() => clampExplorerWidth(initialWidth));
   const [openEditorsExpanded, setOpenEditorsExpanded] = useState<boolean>(true);
   const [favoritesExpanded, setFavoritesExpanded] = useState<boolean>(true);
   const [sourceControlExpanded, setSourceControlExpanded] = useState<boolean>(loadSourceControlExpanded);
@@ -315,6 +336,15 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   expandedDirsRef.current = expandedDirs;
   const rootFolderPathRef = useRef<string | null>(rootFolderPath);
   rootFolderPathRef.current = rootFolderPath;
+  const onExpandedFoldersChangeRef = useRef(onExpandedFoldersChange);
+  onExpandedFoldersChangeRef.current = onExpandedFoldersChange;
+  const hydratedRootRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (initialWidth !== undefined) {
+      setWidth(clampExplorerWidth(initialWidth));
+    }
+  }, [initialWidth]);
 
   const dirtyColor = currentTheme === 'light' ? '#b45309' : '#e2c08d';
   const subtleTextColor = currentTheme === 'light' ? 'rgba(51,51,51,0.65)' : 'rgba(212,212,212,0.55)';
@@ -421,6 +451,26 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
     );
   };
 
+  const pruneFailedExpandedDir = useCallback((failedDirPath: string) => {
+    const normFailed = normalizePathForCompare(failedDirPath);
+    let removed = false;
+    const next = new Set<string>();
+    for (const existing of expandedDirsRef.current) {
+      if (normalizePathForCompare(existing) === normFailed) {
+        removed = true;
+      } else {
+        next.add(existing);
+      }
+    }
+    if (!removed) return;
+    expandedDirsRef.current = next;
+    setExpandedDirs(next);
+    const currentRoot = rootFolderPathRef.current;
+    if (currentRoot) {
+      onExpandedFoldersChangeRef.current?.(currentRoot, Array.from(next));
+    }
+  }, []);
+
   const loadDirectory = useCallback(async (dirPath: string, isRoot = false) => {
     const w = window as any;
     if (!w.electronAPI?.readDirectory) return;
@@ -434,16 +484,22 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
         }));
       } else if (isRoot) {
         setRootError(res?.error || 'Unable to read folder.');
+      } else {
+        pruneFailedExpandedDir(dirPath);
       }
     } catch (err) {
       if (isRoot) {
         setRootError(err instanceof Error ? err.message : 'Unable to read folder.');
+      } else {
+        pruneFailedExpandedDir(dirPath);
       }
     }
-  }, []);
+  }, [pruneFailedExpandedDir]);
 
   // Load root directory when rootFolderPath changes
   useEffect(() => {
+    hydratedRootRef.current = null;
+    expandedDirsRef.current = new Set();
     setExpandedDirs(new Set());
     setEntriesByDir({});
     setRootError(null);
@@ -452,6 +508,30 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
       void loadDirectory(rootFolderPath, true);
     }
   }, [rootFolderPath, loadDirectory]);
+
+  // Restore persisted expanded folders for the active root once settings arrive
+  useEffect(() => {
+    if (!rootFolderPath || expandedFoldersByRoot === undefined) return;
+    const normRoot = normalizePathForCompare(rootFolderPath);
+    if (hydratedRootRef.current === normRoot) return;
+    hydratedRootRef.current = normRoot;
+
+    const rawSaved = expandedFoldersByRoot[normRoot];
+    if (!Array.isArray(rawSaved) || rawSaved.length === 0) return;
+
+    const pruned = pruneExpandedFoldersForRoot(rawSaved, rootFolderPath);
+    if (pruned.length !== rawSaved.length) {
+      onExpandedFoldersChangeRef.current?.(rootFolderPath, pruned);
+    }
+    if (pruned.length === 0) return;
+
+    const next = new Set(pruned);
+    expandedDirsRef.current = next;
+    setExpandedDirs(next);
+    for (const dirPath of pruned) {
+      void loadDirectory(dirPath, false);
+    }
+  }, [rootFolderPath, expandedFoldersByRoot, loadDirectory]);
 
   // Refresh root and all expanded folders when refreshToken changes (e.g. after Save / Rename)
   useEffect(() => {
@@ -534,29 +614,37 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   }, [contextMenu]);
 
   const handleCollapseAll = useCallback(() => {
+    expandedDirsRef.current = new Set();
     setExpandedDirs(new Set());
+    const currentRoot = rootFolderPathRef.current;
+    if (currentRoot) {
+      onExpandedFoldersChangeRef.current?.(currentRoot, []);
+    }
   }, []);
 
   const toggleDirectory = useCallback(
     (dirPath: string) => {
-      setExpandedDirs(prev => {
-        const next = new Set(prev);
-        let found: string | null = null;
-        const normTarget = normalizePathForCompare(dirPath);
-        for (const existing of next) {
-          if (normalizePathForCompare(existing) === normTarget) {
-            found = existing;
-            break;
-          }
+      const next = new Set(expandedDirsRef.current);
+      let found: string | null = null;
+      const normTarget = normalizePathForCompare(dirPath);
+      for (const existing of next) {
+        if (normalizePathForCompare(existing) === normTarget) {
+          found = existing;
+          break;
         }
-        if (found) {
-          next.delete(found);
-        } else {
-          next.add(dirPath);
-          void loadDirectory(dirPath, false);
-        }
-        return next;
-      });
+      }
+      if (found) {
+        next.delete(found);
+      } else {
+        next.add(dirPath);
+        void loadDirectory(dirPath, false);
+      }
+      expandedDirsRef.current = next;
+      setExpandedDirs(next);
+      const currentRoot = rootFolderPathRef.current;
+      if (currentRoot) {
+        onExpandedFoldersChangeRef.current?.(currentRoot, Array.from(next));
+      }
     },
     [loadDirectory],
   );
@@ -565,19 +653,26 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
     e.preventDefault();
     const startX = e.clientX;
     const startWidth = width;
+    let latestWidth = startWidth;
 
     const onMouseMove = (moveEvent: MouseEvent) => {
-      const nextWidth = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, startWidth + (moveEvent.clientX - startX)));
-      setWidth(nextWidth);
+      latestWidth = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, startWidth + (moveEvent.clientX - startX)));
+      setWidth(latestWidth);
     };
 
     const onMouseUp = () => {
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
+      onWidthChange?.(latestWidth);
     };
 
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);
+  };
+
+  const handleResizeDoubleClick = () => {
+    setWidth(DEFAULT_WIDTH);
+    onWidthChange?.(DEFAULT_WIDTH);
   };
 
   const handleNewFileFromContextMenu = () => {
@@ -751,6 +846,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
     setContextMenu(null);
     if (entry.isDirectory) {
       onChangeRootFolder?.(entry.path);
+      onRecordRecentFolder?.(entry.path);
     }
   };
 
@@ -1492,7 +1588,10 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                           data-testid={`explorer-favorite-item-${favName}`}
                           data-path={favPath}
                           title={favPath}
-                          onClick={() => onChangeRootFolder?.(favPath)}
+                          onClick={() => {
+                            onChangeRootFolder?.(favPath);
+                            onRecordRecentFolder?.(favPath);
+                          }}
                           onMouseEnter={e => {
                             if (!isCurrentRoot) {
                               (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
@@ -1764,6 +1863,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
       <div
         data-testid="explorer-resize-handle"
         onMouseDown={handleResizeMouseDown}
+        onDoubleClick={handleResizeDoubleClick}
         style={{
           position: 'absolute',
           top: 0,

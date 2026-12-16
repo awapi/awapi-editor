@@ -1,5 +1,6 @@
 import type { EncodingKind } from '../shared/encodings';
 import type { EditorPreferences } from '../shared/editorPreferences';
+import type { EditorLayoutState, ExpandedFoldersByRoot, TabViewState } from '../shared/layout';
 import type { SidebarPanelId, SidebarPanelVisibility } from '../shared/sidebarPanels';
 import type {
   PtyCreateOptions,
@@ -43,7 +44,8 @@ declare global {
         filePath: string | null,
         content: string,
         eol?: 'LF' | 'CRLF',
-        encoding?: EncodingKind
+        encoding?: EncodingKind,
+        options?: { defaultPath?: string; suggestedName?: string }
       ) => Promise<string | null>;
       confirmUnsavedChanges: (tabTitle: string) => Promise<'save' | 'dont-save' | 'cancel'>;
       confirmReloadExternalChange: (tabTitle: string) => Promise<'reload' | 'keep'>;
@@ -89,8 +91,23 @@ declare global {
           isDirty: boolean;
           eol?: 'LF' | 'CRLF';
           encoding?: EncodingKind;
+          viewState?: TabViewState;
         }>;
       }) => Promise<boolean>;
+      /** Synchronous session flush used during window close (`beforeunload`/`pagehide`). */
+      saveSessionSync?: (session: {
+        activeTabId: string | null;
+        tabs: Array<{
+          id: string;
+          title: string;
+          filePath: string | null;
+          content: string;
+          isDirty: boolean;
+          eol?: 'LF' | 'CRLF';
+          encoding?: EncodingKind;
+          viewState?: TabViewState;
+        }>;
+      }) => boolean;
       loadSession: () => Promise<{
         activeTabId: string | null;
         tabs: Array<{
@@ -101,6 +118,7 @@ declare global {
           isDirty: boolean;
           eol?: 'LF' | 'CRLF';
           encoding?: EncodingKind;
+          viewState?: TabViewState;
         }>;
       } | null>;
 
@@ -112,6 +130,9 @@ declare global {
         terminalFont?: string | null;
         explorerFolderPath?: string | null;
         explorerVisible?: boolean;
+        explorerWidth?: number;
+        explorerExpandedFolders?: ExpandedFoldersByRoot;
+        editorLayout?: EditorLayoutState;
         favoriteFolders?: string[];
         /** Left sidebar panel visibility (View → Panels). Missing entries = visible. */
         sidebarPanels?: Partial<SidebarPanelVisibility>;
@@ -127,6 +148,9 @@ declare global {
         terminalFont?: string | null;
         explorerFolderPath?: string | null;
         explorerVisible?: boolean;
+        explorerWidth?: number;
+        explorerExpandedFolders?: ExpandedFoldersByRoot;
+        editorLayout?: EditorLayoutState;
         favoriteFolders?: string[];
         /** Left sidebar panel visibility (View → Panels). Missing entries = visible. */
         sidebarPanels?: Partial<SidebarPanelVisibility>;
@@ -144,6 +168,8 @@ declare global {
       openDirDialog: () => Promise<string | null>;
       openInExplorer: (dirPath: string) => Promise<void>;
       openExplorerFolderDialog: () => Promise<string | null>;
+      /** Record a user-initiated folder open in File -> Open Recent. */
+      addRecentFolder: (dirPath: string) => Promise<void>;
       readDirectory: (
         dirPath: string
       ) => Promise<
@@ -211,11 +237,26 @@ declare global {
       onNewFile: (callback: () => void) => void;
       onOpenFile: (callback: () => void) => void;
       onOpenFolder: (callback: () => void) => void;
+      /** Quick Open modal trigger (main window only). Returns an unsubscribe function. */
+      onQuickOpen: (callback: () => void) => () => void;
+      /** Lists files under `rootDir` asynchronously for Quick Open. */
+      listQuickOpenFiles: (
+        rootDir: string,
+        requestId: number
+      ) => Promise<
+        | { ok: true; files: string[]; truncated: boolean; cancelled: boolean }
+        | { ok: false; error: string; cancelled: boolean }
+      >;
+      /** Cancels an in-flight Quick Open directory scan. */
+      cancelQuickOpen: (requestId?: number) => Promise<void>;
+      /** Fetches the persisted recent files and recent folders lists. */
+      getRecentEntries: () => Promise<{ recentFiles: string[]; recentFolders: string[] }>;
       onSaveFile: (callback: () => void) => void;
       onSaveAsFile: (callback: () => void) => void;
       onSaveAllFiles: (callback: () => void) => void;
       onCloseTab: (callback: () => void) => void;
       onReopenClosedTab: (callback: () => void) => void;
+      onDuplicateTab: (callback: () => void) => void;
       /** Returns an unsubscribe function. */
       onFind: (callback: () => void) => () => void;
       onReplace: (callback: () => void) => void;

@@ -7,11 +7,21 @@ import {
   normalizeEditorPreferences,
   type EditorPreferences,
 } from '../shared/editorPreferences';
+import {
+  clampExplorerWidth,
+  normalizeEditorLayout,
+  normalizeExpandedFoldersByRoot,
+  sanitizeTabViewState,
+  type EditorLayoutState,
+  type ExpandedFoldersByRoot,
+} from '../shared/layout';
+import { sanitizeWindowState, type WindowState } from './windowState';
 
 /** Line-ending kinds supported by the editor. */
 type EolKind = 'LF' | 'CRLF';
 
 export const MAX_RECENT_FILES = 10;
+export const MAX_RECENT_FOLDERS = 10;
 
 export interface AppSettings {
   /** Custom directory where session folder is stored. null = use userData default. */
@@ -20,8 +30,12 @@ export interface AppSettings {
   theme?: string | null;
   /** Most recently opened/saved file paths (newest first). */
   recentFiles?: string[];
+  /** Most recently opened folder paths (newest first). */
+  recentFolders?: string[];
   /** Shared starting directory for Open File and Open Folder. */
   lastOpenDirectory?: string;
+  /** Remembered starting directory for Save As / saving untitled documents. */
+  lastSaveDirectory?: string;
   /** "Open in External Terminal" app. null/undefined = automatic; see TerminalPreference. */
   externalTerminal?: string | null;
   /** Shell for the integrated terminal. null/undefined = automatic; see TerminalPreference. */
@@ -38,6 +52,14 @@ export interface AppSettings {
   sidebarPanels?: Partial<SidebarPanelVisibility>;
   /** User editor preferences (font, indentation, wrap, minimap, line numbers, whitespace). */
   editorPreferences?: EditorPreferences;
+  /** Main window bounds and maximized state. */
+  windowState?: WindowState;
+  /** File Explorer sidebar width in pixels. */
+  explorerWidth?: number;
+  /** Expanded folder paths remembered per normalized root folder path. */
+  explorerExpandedFolders?: ExpandedFoldersByRoot;
+  /** Persisted split/diff pane view mode, secondary tab ID, and split proportion. */
+  editorLayout?: EditorLayoutState;
 }
 
 /** Lazily compute settings file path (not at module load time) */
@@ -53,6 +75,23 @@ export function loadAppSettings(): AppSettings {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         if (parsed.editorPreferences !== undefined) {
           parsed.editorPreferences = normalizeEditorPreferences(parsed.editorPreferences);
+        }
+        if (parsed.windowState !== undefined) {
+          const validWindowState = sanitizeWindowState(parsed.windowState);
+          if (validWindowState) {
+            parsed.windowState = validWindowState;
+          } else {
+            delete parsed.windowState;
+          }
+        }
+        if (parsed.explorerWidth !== undefined) {
+          parsed.explorerWidth = clampExplorerWidth(parsed.explorerWidth);
+        }
+        if (parsed.explorerExpandedFolders !== undefined) {
+          parsed.explorerExpandedFolders = normalizeExpandedFoldersByRoot(parsed.explorerExpandedFolders);
+        }
+        if (parsed.editorLayout !== undefined) {
+          parsed.editorLayout = normalizeEditorLayout(parsed.editorLayout);
         }
         return parsed;
       }
@@ -72,12 +111,35 @@ export function saveAppSettings(settings: Partial<AppSettings>): void {
           current.editorPreferences ? normalizeEditorPreferences(current.editorPreferences) : undefined,
         )
       : current.editorPreferences;
+  const normalizedWindowState =
+    settings.windowState !== undefined
+      ? sanitizeWindowState(settings.windowState)
+      : current.windowState;
+  const normalizedExplorerWidth =
+    settings.explorerWidth !== undefined
+      ? clampExplorerWidth(settings.explorerWidth)
+      : current.explorerWidth;
+  const normalizedExpandedFolders =
+    settings.explorerExpandedFolders !== undefined
+      ? normalizeExpandedFoldersByRoot(settings.explorerExpandedFolders)
+      : current.explorerExpandedFolders;
+  const normalizedEditorLayout =
+    settings.editorLayout !== undefined
+      ? normalizeEditorLayout(settings.editorLayout)
+      : current.editorLayout;
   const merged: AppSettings = {
     ...current,
     ...settings,
     sessionDir: settings.sessionDir !== undefined ? settings.sessionDir : current.sessionDir,
     ...(normalizedEditorPrefs !== undefined ? { editorPreferences: normalizedEditorPrefs } : {}),
+    ...(normalizedWindowState !== undefined ? { windowState: normalizedWindowState } : {}),
+    ...(normalizedExplorerWidth !== undefined ? { explorerWidth: normalizedExplorerWidth } : {}),
+    ...(normalizedExpandedFolders !== undefined ? { explorerExpandedFolders: normalizedExpandedFolders } : {}),
+    ...(normalizedEditorLayout !== undefined ? { editorLayout: normalizedEditorLayout } : {}),
   };
+  if (settings.windowState !== undefined && normalizedWindowState === undefined) {
+    delete merged.windowState;
+  }
   const settingsFile = getSettingsFilePath();
   const dir = join(app.getPath('userData'));
   if (!fs.existsSync(dir)) {
@@ -114,6 +176,79 @@ export async function pickOpenPaths(
   return filePaths;
 }
 
+export interface SaveDialogOptions {
+  /** Existing document path (preferred during Save As on a file-backed tab). */
+  defaultPath?: string;
+  /** Suggested file name (e.g. tab title) when saving an untitled document. */
+  suggestedName?: string;
+}
+
+export function parseSaveDialogOptions(raw: unknown): SaveDialogOptions {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const options: SaveDialogOptions = {};
+  if (typeof obj.defaultPath === 'string' && obj.defaultPath.trim()) {
+    options.defaultPath = obj.defaultPath;
+  }
+  if (typeof obj.suggestedName === 'string' && obj.suggestedName.trim()) {
+    options.suggestedName = obj.suggestedName;
+  }
+  return options;
+}
+
+export function sanitizeSaveFileName(suggestedName?: string): string {
+  if (typeof suggestedName !== 'string') return 'Untitled.txt';
+  const cleaned = suggestedName
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
+    .trim()
+    .replace(/[. ]+$/g, '');
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'Untitled.txt';
+  if (cleaned.toLowerCase() === 'untitled') return 'Untitled.txt';
+  return cleaned;
+}
+
+export async function pickSavePath(
+  options: SaveDialogOptions | undefined,
+  showDialog: (defaultPath: string) => Promise<Electron.SaveDialogReturnValue>,
+): Promise<string | null> {
+  const existingPath =
+    typeof options?.defaultPath === 'string' && options.defaultPath.trim()
+      ? options.defaultPath
+      : undefined;
+
+  const previous = loadAppSettings().lastSaveDirectory;
+  let defaultPath: string;
+  if (existingPath) {
+    defaultPath = existingPath;
+  } else {
+    const fileName = sanitizeSaveFileName(options?.suggestedName);
+    let rememberedDir: string | undefined;
+    if (typeof previous === 'string' && previous) {
+      try {
+        if ((await fs.promises.stat(previous)).isDirectory()) rememberedDir = previous;
+      } catch (error) {
+        console.warn('Last save directory is unavailable:', error);
+      }
+    }
+    defaultPath = rememberedDir ? join(rememberedDir, fileName) : fileName;
+  }
+
+  const { canceled, filePath } = await showDialog(defaultPath);
+  if (canceled || !filePath) return null;
+
+  if (!existingPath) {
+    const directory = dirname(filePath);
+    if (directory && directory !== previous) {
+      try {
+        saveAppSettings({ lastSaveDirectory: directory });
+      } catch (error) {
+        console.error('Failed to remember the save directory:', error);
+      }
+    }
+  }
+  return filePath;
+}
+
 /** Return the list of recently opened/saved file paths (newest first). */
 export function getRecentFiles(): string[] {
   const list = loadAppSettings().recentFiles;
@@ -141,6 +276,78 @@ export function clearRecentFiles(): void {
 export function removeRecentFile(filePath: string): string[] {
   const updated = getRecentFiles().filter(p => p !== filePath);
   saveAppSettings({ recentFiles: updated });
+  return updated;
+}
+
+/**
+ * Normalize a folder path into a deduplication key: strips trailing separators
+ * (preserving roots such as `/` and `C:/`) and lowercases on case-insensitive
+ * platforms (`win32`, `darwin`).
+ */
+export function normalizeRecentFolderKey(
+  folderPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const unified = platform === 'win32' ? folderPath.replace(/\\/g, '/') : folderPath;
+  let normalized: string;
+  if (/^\/+$/.test(unified)) {
+    normalized = '/';
+  } else if (/^[a-zA-Z]:\/+$/.test(unified)) {
+    // Preserve the root separator on Windows drive roots (e.g. "C:/").
+    normalized = `${unified.slice(0, 2)}/`;
+  } else {
+    normalized = unified.replace(/\/+$/, '');
+  }
+  return platform === 'win32' || platform === 'darwin'
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
+/** Return the list of recently opened folder paths (newest first). */
+export function getRecentFolders(): string[] {
+  const list = loadAppSettings().recentFolders;
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+    .slice(0, MAX_RECENT_FOLDERS);
+}
+
+/**
+ * Add a folder path to the top of the recent folders list, deduplicating any
+ * equivalent entry (keeping the newest spelling) and capping at `MAX_RECENT_FOLDERS`.
+ */
+export function addRecentFolder(
+  folderPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (!folderPath || typeof folderPath !== 'string' || !folderPath.trim()) {
+    return getRecentFolders();
+  }
+  const targetKey = normalizeRecentFolderKey(folderPath, platform);
+  const existing = getRecentFolders().filter(
+    p => normalizeRecentFolderKey(p, platform) !== targetKey,
+  );
+  const updated = [folderPath, ...existing].slice(0, MAX_RECENT_FOLDERS);
+  saveAppSettings({ recentFolders: updated });
+  return updated;
+}
+
+/** Clear all recently opened folder paths without affecting recent files or favorites. */
+export function clearRecentFolders(): void {
+  saveAppSettings({ recentFolders: [] });
+}
+
+/** Remove a single folder path from the recent folders list. */
+export function removeRecentFolder(
+  folderPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (!folderPath || typeof folderPath !== 'string') return getRecentFolders();
+  const targetKey = normalizeRecentFolderKey(folderPath, platform);
+  const updated = getRecentFolders().filter(
+    p => normalizeRecentFolderKey(p, platform) !== targetKey,
+  );
+  saveAppSettings({ recentFolders: updated });
   return updated;
 }
 
@@ -212,16 +419,20 @@ export function migrateOldSessionFormat(): void {
     // Save metadata (without content)
     const metadata = {
       activeTabId: oldData.activeTabId || null,
-      tabs: (oldData.tabs || []).map((tab: any) => ({
-        id: tab.id,
-        title: tab.title,
-        filePath: tab.filePath,
-        isDirty: tab.isDirty ?? false,
-        language: tab.language,
-        eol: tab.eol,
-        encoding: tab.encoding as EncodingKind | undefined,
-        themeOverride: tab.themeOverride,
-      })),
+      tabs: (oldData.tabs || []).map((tab: any) => {
+        const viewState = sanitizeTabViewState(tab.viewState);
+        return {
+          id: tab.id,
+          title: tab.title,
+          filePath: tab.filePath,
+          isDirty: tab.isDirty ?? false,
+          language: tab.language,
+          eol: tab.eol,
+          encoding: tab.encoding as EncodingKind | undefined,
+          themeOverride: tab.themeOverride,
+          ...(viewState ? { viewState } : {}),
+        };
+      }),
     };
     fs.writeFileSync(getSessionMetadataPath(), JSON.stringify(metadata), 'utf-8');
 
@@ -270,16 +481,20 @@ export function saveSession(sessionData: any): boolean {
     // Save metadata (without content)
     const metadata = {
       activeTabId: sessionData.activeTabId || null,
-      tabs: (sessionData.tabs || []).map((tab: any) => ({
-        id: tab.id,
-        title: tab.title,
-        filePath: tab.filePath,
-        isDirty: tab.isDirty ?? false,
-        language: tab.language,
-        eol: tab.eol,
-        encoding: tab.encoding as EncodingKind | undefined,
-        themeOverride: tab.themeOverride,
-      })),
+      tabs: (sessionData.tabs || []).map((tab: any) => {
+        const viewState = sanitizeTabViewState(tab.viewState);
+        return {
+          id: tab.id,
+          title: tab.title,
+          filePath: tab.filePath,
+          isDirty: tab.isDirty ?? false,
+          language: tab.language,
+          eol: tab.eol,
+          encoding: tab.encoding as EncodingKind | undefined,
+          themeOverride: tab.themeOverride,
+          ...(viewState ? { viewState } : {}),
+        };
+      }),
     };
     fs.writeFileSync(getSessionMetadataPath(), JSON.stringify(metadata), 'utf-8');
     return true;
@@ -312,6 +527,7 @@ export function loadSession(): any {
           content = fs.readFileSync(unsavedPath, 'utf-8');
         }
       }
+      const viewState = sanitizeTabViewState(tab.viewState);
       return {
         id: tab.id,
         title: tab.title,
@@ -322,6 +538,7 @@ export function loadSession(): any {
         eol: tab.eol,
         encoding: tab.encoding,
         themeOverride: tab.themeOverride,
+        ...(viewState ? { viewState } : {}),
       };
     });
 

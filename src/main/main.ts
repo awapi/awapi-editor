@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, shell, nativeTheme, clipboard, webContents, protocol, net } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, shell, nativeTheme, clipboard, webContents, protocol, net, screen } from 'electron';
 
 // Set app name BEFORE any imports that use app.getPath()
 app.name = 'AwapiEditor';
@@ -57,7 +57,9 @@ import {
   SHORTCUTS_REFERENCE_ACCELERATOR,
   TOGGLE_EXPLORER_ACCELERATOR,
   MARKDOWN_PREVIEW_ACCELERATOR,
+  QUICK_OPEN_ACCELERATOR,
 } from './shortcuts';
+import { listFilesForQuickOpen, QuickOpenRequestManager } from './quickOpen';
 import {
   createMarkdownPreviewManager,
   getCascadedPosition,
@@ -131,20 +133,33 @@ import {
   type CliCommandDeps,
   type CliArgDeps,
 } from './cliCommand';
-import { 
-  loadAppSettings, 
-  saveAppSettings, 
+import {
+  loadAppSettings,
+  saveAppSettings,
   getSessionDirPath,
   getDefaultBackupDir,
-  saveSession, 
+  saveSession,
   loadSession,
   getRecentFiles,
   pickOpenPaths,
+  parseSaveDialogOptions,
+  pickSavePath,
   addRecentFile,
   clearRecentFiles,
   removeRecentFile,
+  getRecentFolders,
+  addRecentFolder,
+  clearRecentFolders,
+  removeRecentFolder,
   type AppSettings
 } from './session';
+import { buildOpenRecentSubmenu } from './recentMenu';
+import {
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+  captureWindowState,
+  normalizeWindowState,
+} from './windowState';
 
 /** Line-ending kinds supported by the editor. Mirrors renderer/src/lineEndings. */
 type EolKind = 'LF' | 'CRLF';
@@ -169,6 +184,63 @@ function applyEol(content: string, eol: EolKind): string {
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
 
 let mainWindow: BrowserWindow | null = null;
+let windowStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
+const WINDOW_STATE_SAVE_DEBOUNCE_MS = 300;
+
+function clearWindowStateSaveTimer(): void {
+  if (windowStateSaveTimer !== null) {
+    clearTimeout(windowStateSaveTimer);
+    windowStateSaveTimer = null;
+  }
+}
+
+function persistMainWindowState(): void {
+  clearWindowStateSaveTimer();
+  const state = captureWindowState(mainWindow);
+  if (!state) return;
+  try {
+    saveAppSettings({ windowState: state });
+  } catch (error) {
+    console.error('Failed to persist window state:', error);
+  }
+}
+
+function scheduleMainWindowStateSave(): void {
+  clearWindowStateSaveTimer();
+  windowStateSaveTimer = setTimeout(() => {
+    windowStateSaveTimer = null;
+    persistMainWindowState();
+  }, WINDOW_STATE_SAVE_DEBOUNCE_MS);
+}
+
+function ensureMainWindowVisibleOnDisplays(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const current = captureWindowState(mainWindow);
+  if (!current) return;
+  const allDisplays = screen.getAllDisplays().map(d => d.workArea);
+  const primaryDisplay = screen.getPrimaryDisplay().workArea;
+  const normalized = normalizeWindowState(current, allDisplays, primaryDisplay);
+  const boundsChanged =
+    normalized.x !== current.x ||
+    normalized.y !== current.y ||
+    normalized.width !== current.width ||
+    normalized.height !== current.height;
+  if (!boundsChanged) return;
+
+  if (!mainWindow.isMaximized() && !mainWindow.isFullScreen() && normalized.x !== undefined && normalized.y !== undefined) {
+    mainWindow.setBounds({
+      x: normalized.x,
+      y: normalized.y,
+      width: normalized.width,
+      height: normalized.height,
+    });
+  }
+  try {
+    saveAppSettings({ windowState: normalized });
+  } catch (error) {
+    console.error('Failed to persist adjusted window state:', error);
+  }
+}
 
 /**
  * Extract all file and directory paths from argv produced by Electron / the OS,
@@ -207,6 +279,12 @@ function recordRecentFile(filePath: string): void {
   rebuildAppMenu();
 }
 
+/** Add `dirPath` to "Open Recent" folders and refresh the application menu. */
+function recordRecentFolder(dirPath: string): void {
+  addRecentFolder(dirPath);
+  rebuildAppMenu();
+}
+
 /**
  * Send a file-open request (OS "Open With", CLI argument, or File -> Open Recent)
  * to the renderer once it is ready. These are user-initiated opens, so the file
@@ -235,6 +313,7 @@ function sendFolderToRenderer(dirPath: string): void {
     return mainWindow!;
   });
   saveAppSettings({ explorerFolderPath: dirPath, explorerVisible: true });
+  recordRecentFolder(dirPath);
   sendWhenLoaded(win, 'folder:openFromArgs', dirPath);
 }
 
@@ -306,9 +385,18 @@ function routeExternalLinksToBrowser(webContents: Electron.WebContents): void {
 }
 
 function createWindow() {
+  const savedWindowState = loadAppSettings().windowState;
+  const allDisplays = screen.getAllDisplays().map(d => d.workArea);
+  const primaryDisplay = screen.getPrimaryDisplay().workArea;
+  const initialWindowState = normalizeWindowState(savedWindowState, allDisplays, primaryDisplay);
+
   mainWindow = new BrowserWindow({
-    width: 1024,
-    height: 768,
+    x: initialWindowState.x,
+    y: initialWindowState.y,
+    width: initialWindowState.width,
+    height: initialWindowState.height,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
     icon: join(__dirname, '../../build/icon.png'),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -316,12 +404,16 @@ function createWindow() {
       nodeIntegration: false,
     },
   });
+  if (initialWindowState.isMaximized) {
+    mainWindow.maximize();
+  }
   // The inline "Preview only" view can contain external links.
   routeExternalLinksToBrowser(mainWindow.webContents);
 
   // Close all popout windows when the main window is closed. Pop-out tabs are
   // not part of the session, so dirty pop-outs are asked to save first.
   mainWindow.on('close', (event) => {
+    persistMainWindowState();
     if (mainWindowCloseCoordinator.requestMainClose()) {
       event.preventDefault();
       return;
@@ -342,6 +434,7 @@ function createWindow() {
   // On macOS the app outlives its windows; drop the destroyed window so menu
   // rebuilds (e.g. Clear Recent) don't touch it.
   mainWindow.on('closed', () => {
+    clearWindowStateSaveTimer();
     mainWindow = null;
   });
 
@@ -351,9 +444,17 @@ function createWindow() {
   // when the user pins them (Always on Top).
   mainWindow.on('move', () => {
     syncDockedMarkdownPreviewsToMain();
+    scheduleMainWindowStateSave();
   });
   mainWindow.on('resize', () => {
     syncDockedMarkdownPreviewsToMain();
+    scheduleMainWindowStateSave();
+  });
+  mainWindow.on('maximize', () => {
+    scheduleMainWindowStateSave();
+  });
+  mainWindow.on('unmaximize', () => {
+    scheduleMainWindowStateSave();
   });
 
   // Handle Ctrl++ (Ctrl+Shift+=) for zoom in — the menu only registers Ctrl+=.
@@ -402,6 +503,11 @@ app.whenReady().then(() => {
 
   // An 'open-file' event right after 'ready' may already have created it.
   if (!mainWindow) createWindow();
+
+  // Keep the live main window visible if an external monitor is unplugged.
+  screen.on('display-removed', () => {
+    ensureMainWindowVisibleOnDisplays();
+  });
 
   // Open file(s) or folder(s) passed as CLI arguments (Windows/Linux "Open With", context menu, or terminal `awed`)
   const { files: cliFiles, directories: cliDirectories } = extractPathsFromArgv(process.argv, process.cwd());
@@ -528,6 +634,10 @@ ipcMain.handle('session:save', async (_, sessionData: unknown) => {
   return saveSession(sessionData);
 });
 
+ipcMain.on('session:saveSync', (event, sessionData: unknown) => {
+  event.returnValue = saveSession(sessionData);
+});
+
 ipcMain.handle('session:load', async () => {
   return loadSession();
 });
@@ -633,7 +743,55 @@ ipcMain.handle('explorer:openFolderDialog', async (event) => {
     properties: ['openDirectory'],
     title: 'Open Folder in Explorer',
   }));
-  return filePaths[0] ?? null;
+  const selected = filePaths[0] ?? null;
+  if (selected) {
+    recordRecentFolder(selected);
+  }
+  return selected;
+});
+
+ipcMain.handle('recentFolders:add', async (_, dirPath: unknown) => {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) return;
+  if (!isExistingDirectory(dirPath)) return;
+  recordRecentFolder(dirPath);
+});
+
+// ── Quick Open IPC ───────────────────────────────────────────────────────────
+const quickOpenRequests = new QuickOpenRequestManager();
+const quickOpenOwnersWithCleanup = new Set<number>();
+
+ipcMain.handle('quickOpen:listFiles', async (event, rootDir: unknown, requestId: unknown) => {
+  if (typeof rootDir !== 'string' || !rootDir.trim()) {
+    return { ok: false, error: 'Invalid directory path.', cancelled: false };
+  }
+  const reqId = typeof requestId === 'number' && Number.isFinite(requestId) ? requestId : 0;
+  const owner = event.sender;
+  const ownerId = owner.id;
+  if (!quickOpenOwnersWithCleanup.has(ownerId)) {
+    quickOpenOwnersWithCleanup.add(ownerId);
+    owner.once('destroyed', () => {
+      quickOpenRequests.cancel(ownerId);
+      quickOpenOwnersWithCleanup.delete(ownerId);
+    });
+  }
+  const signal = quickOpenRequests.start(ownerId, reqId);
+  try {
+    return await listFilesForQuickOpen(rootDir, { signal });
+  } finally {
+    quickOpenRequests.finish(ownerId, reqId);
+  }
+});
+
+ipcMain.handle('quickOpen:cancel', (event, requestId?: unknown) => {
+  const reqId = typeof requestId === 'number' && Number.isFinite(requestId) ? requestId : undefined;
+  quickOpenRequests.cancel(event.sender.id, reqId);
+});
+
+ipcMain.handle('recent:list', async () => {
+  return {
+    recentFiles: getRecentFiles(),
+    recentFolders: getRecentFolders(),
+  };
 });
 
 ipcMain.handle('explorer:readDir', async (_, dirPath: string) => {
@@ -644,6 +802,7 @@ ipcMain.handle('explorer:deletePath', async (_, targetPath: string) => {
   const res = deleteExplorerPath(targetPath);
   if (res.ok && typeof targetPath === 'string' && targetPath) {
     removeRecentFile(targetPath);
+    removeRecentFolder(targetPath);
     rebuildAppMenu();
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('explorer:dirChanged', dirname(targetPath));
@@ -1200,17 +1359,24 @@ ipcMain.handle('print:preview', async (_, content: string, _language: string, ti
 
 ipcMain.handle(
   'dialog:saveFile',
-  async (event, filePath: string, content: string, eol?: EolKind, encoding?: EncodingKind) => {
+  async (
+    event,
+    filePath: string | null,
+    content: string,
+    eol?: EolKind,
+    encoding?: EncodingKind,
+    rawOptions?: unknown,
+  ) => {
     const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
     if (!win) return null;
-    let targetPath = filePath;
+    let targetPath = typeof filePath === 'string' && filePath ? filePath : null;
 
     if (!targetPath) {
-      const { canceled, filePath: newPath } = await dialog.showSaveDialog(win, {
-        defaultPath: 'Untitled.txt',
-      });
-      if (canceled || !newPath) return null;
-      targetPath = newPath;
+      const options = parseSaveDialogOptions(rawOptions);
+      targetPath = await pickSavePath(options, defaultPath =>
+        dialog.showSaveDialog(win, { defaultPath }),
+      );
+      if (!targetPath) return null;
     }
 
     const normalized = applyEol(content, eol ?? 'LF');
@@ -2021,34 +2187,35 @@ const isMac = process.platform === 'darwin';
 const asBrowserWindow = (win: Electron.BrowserWindow | Electron.BaseWindow | undefined): Electron.BrowserWindow | undefined =>
   win instanceof BrowserWindow ? win : undefined;
 
-function buildRecentFilesSubmenu(): Electron.MenuItemConstructorOptions[] {
-  const recentFiles = getRecentFiles();
-  if (recentFiles.length === 0) {
-    return [{ label: 'No Recent Files', enabled: false }];
-  }
-
-  return [
-    ...recentFiles.map((filePath): Electron.MenuItemConstructorOptions => ({
-      label: filePath,
-      click: () => {
-        if (!fs.existsSync(filePath)) {
-          removeRecentFile(filePath);
-          rebuildAppMenu();
-          dialog.showErrorBox('File Not Found', `The file "${filePath}" no longer exists on disk.`);
-          return;
-        }
-        sendFileToRenderer(filePath);
-      },
-    })),
-    { type: 'separator' },
-    {
-      label: 'Clear Recent',
-      click: () => {
-        clearRecentFiles();
+function buildRecentSubmenu(): Electron.MenuItemConstructorOptions[] {
+  return buildOpenRecentSubmenu(getRecentFiles(), getRecentFolders(), {
+    onOpenFile: (filePath) => {
+      if (!fs.existsSync(filePath)) {
+        removeRecentFile(filePath);
         rebuildAppMenu();
-      },
+        dialog.showErrorBox('File Not Found', `The file "${filePath}" no longer exists on disk.`);
+        return;
+      }
+      sendFileToRenderer(filePath);
     },
-  ];
+    onOpenFolder: (folderPath) => {
+      if (!isExistingDirectory(folderPath)) {
+        removeRecentFolder(folderPath);
+        rebuildAppMenu();
+        dialog.showErrorBox('Folder Not Found', `The folder "${folderPath}" is unavailable or no longer exists on disk.`);
+        return;
+      }
+      sendFolderToRenderer(folderPath);
+    },
+    onClearFiles: () => {
+      clearRecentFiles();
+      rebuildAppMenu();
+    },
+    onClearFolders: () => {
+      clearRecentFolders();
+      rebuildAppMenu();
+    },
+  });
 }
 
 function rebuildAppMenu(): void {
@@ -2081,7 +2248,8 @@ function rebuildAppMenu(): void {
         { label: 'New', accelerator: 'CmdOrCtrl+N', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:new') },
         { label: 'Open', accelerator: 'CmdOrCtrl+O', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:open') },
         { label: 'Open Folder…', click: () => mainWindow?.webContents.send('menu:openFolder') },
-        { label: 'Open Recent', submenu: buildRecentFilesSubmenu() },
+        { label: 'Quick Open…', accelerator: QUICK_OPEN_ACCELERATOR, click: () => mainWindow?.webContents.send('menu:quickOpen') },
+        { label: 'Open Recent', submenu: buildRecentSubmenu() },
         { label: 'Save', accelerator: 'CmdOrCtrl+S', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:save') },
         { label: 'Save As...', accelerator: 'CmdOrCtrl+Shift+S', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:saveAs') },
         { label: 'Save All', accelerator: 'CmdOrCtrl+Shift+Alt+S', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:saveAll') },
@@ -2104,6 +2272,10 @@ function rebuildAppMenu(): void {
           label: 'Reopen Closed Tab',
           accelerator: 'CmdOrCtrl+Shift+T',
           click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:reopenClosedTab'),
+        },
+        {
+          label: 'Duplicate Tab',
+          click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:duplicateTab'),
         },
         { label: 'Pop Out to New Window', accelerator: 'CmdOrCtrl+Shift+N', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:popoutActiveTab') },
         { type: 'separator' },

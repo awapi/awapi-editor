@@ -1,6 +1,7 @@
 """Sequential Copilot workers in visible Herdr Desktop terminals (Python 3.10+)."""
 
 import argparse
+import base64
 from dataclasses import dataclass
 from datetime import date
 import hashlib
@@ -17,6 +18,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 PLAN = Path("docs/v0.6.0-todo.md")
 PHASES = "ABV"
+SETUP = {"scripts/orchestrator.py", "scripts/test_orchestrator.py", ".agents/skills/orchestrator/SKILL.md"}
 ROW = re.compile(
     r"^\| (\d{3}) \| (\w+) \| (\w+) \| (\w+) \| (\w+) \| ([^|\n]+) \| "
     r"\*\*([A-Z]+-\d+) — ([^\n]+?)\.\*\*[^\n]* \|$", re.M
@@ -78,10 +80,14 @@ def check_graph(tasks):
     TopologicalSorter({n: t.needs for n, t in tasks.items()}).prepare()
 
 
-def schedule(tasks, first, last):
+def schedule(tasks, first, last, defer_validation=False):
     if first not in tasks or last not in tasks or first > last:
         raise ValueError("Choose an inclusive range within 001..043")
     done = {t.number for t in tasks.values() if t.states[-1] == "done"}
+    if defer_validation:
+        if last >= 41:
+            raise ValueError("Release gates require validation")
+        done.update(n for n in range(first, last + 1) if tasks[n].states[1] == "done")
     pending = [tasks[i] for i in range(first, last + 1) if i not in done]
     result = []
     while pending:
@@ -146,7 +152,6 @@ def desktop():
 
 
 def worker(context, task, phase, model, state, directory):
-    parent, space, program = context
     name = f"aw-{task.number:03}-{phase.lower()}-{uuid.uuid4().hex[:8]}"
     report = directory / (name + ".json")
     role = {
@@ -171,16 +176,14 @@ def worker(context, task, phase, model, state, directory):
     if phase == "A":
         index = parse(PLAN.read_text(encoding="utf-8"))
         prompt += "\nTask index:\n" + "\n".join(f"{n:03} {t.title}" for n, t in index.items())
-    print(f"{name} {task.key} {model}", flush=True)
-    result = subprocess.run([
-        "hc", "run", "--parent", parent, "--label", f"herdr.space={space}",
-        "--cwd", str(Path.cwd()), "--name", name, "--no-notify", "--timeout", "7200",
-        "--", program, *model_args(model), "--allow-all", "--autopilot", "--no-ask-user", "-p", prompt,
-    ], stdout=subprocess.DEVNULL)
-    if result.returncode:
-        raise ValueError(f"{name} exited with hc code {result.returncode}; inspect its tab. "
-                         "Timeout 124 leaves the worker running.")
-    data = json.loads(report.read_text(encoding="utf-8-sig"))
+    if phase == "V" and "baseline" in state:
+        prompt += ("\nValidate this task against the combined uncommitted batch. Other tasks and "
+                   "controller setup changes are present. Do not edit any repository files.")
+    elif "baseline" in state:
+        prompt += ("\nDeferred validation: earlier tasks have uncommitted changes. Preserve them, "
+                   "do not edit controller files, and report only files changed by THIS task, "
+                   "including shared files you modify. Do not run the Validation stage.")
+    data = launch(context, name, task.key, model, prompt, report)
     if not isinstance(data, dict) or not isinstance(data.get("summary"), str) or not data["summary"].strip():
         raise ValueError(f"Missing handoff from {name}")
     print(f"{name}: {data['summary']}", flush=True)
@@ -191,13 +194,182 @@ def worker(context, task, phase, model, state, directory):
     return data
 
 
-def execute(task, context, models, directory, resume, retry_build):
+def launch(context, name, label, model, prompt, report):
+    parent, space, program = context
+    print(f"{name} {label} {model}", flush=True)
+    result = subprocess.run([
+        "hc", "run", "--parent", parent, "--label", f"herdr.space={space}",
+        "--cwd", str(Path.cwd()), "--name", name, "--no-notify", "--timeout", "7200",
+        "--", program, *model_args(model), "--allow-all", "--autopilot", "--no-ask-user", "-p", prompt,
+    ], stdout=subprocess.DEVNULL)
+    if result.returncode:
+        raise ValueError(f"{name} exited with hc code {result.returncode}; inspect its tab. "
+                         "Timeout 124 leaves the worker running.")
+    return json.loads(report.read_text(encoding="utf-8-sig"))
+
+
+def combined_worker(context, group, model, states, directory):
+    ids = [f"{t.number:03}" for t in group]
+    name = f"aw-{'-'.join(ids)}-v-{uuid.uuid4().hex[:8]}"
+    report = directory / (name + ".json")
+    tasks = {key: {"task": t.description(), "needs": t.dependencies(), "reports": states[key]["reports"]}
+             for key, t in zip(ids, group)}
+    handoff = directory / (name + "-input.json")
+    write(handoff, json.dumps(tasks))
+    prompt = (
+        f"Validate only tasks {', '.join(ids)} in dependency order. Read their criteria and prior "
+        f"handoffs from {handoff}. Inspect the combined uncommitted changes. Follow AGENTS.md. "
+        "Use one focused test run covering these tasks and one pnpm run typecheck. Check each "
+        "task independently, failing missing evidence and blocked dependencies. No repository edits, "
+        "delegation, orchestrator, staging, commits, pushing or publishing. Write only a UTF-8 JSON "
+        f"object to {report} keyed by exactly the three-digit task IDs. Each value must be "
+        '{"ok":true,"summary":"actual commands, results and manual evidence in one line","files":[]}. '
+        "Use ok=false with specific findings for failures. No secrets. Then exit."
+    )
+    results = launch(context, name, "combined", model, prompt, report)
+    if not isinstance(results, dict) or set(results) != set(ids) or any(
+            not isinstance(r, dict) or type(r.get("ok")) is not bool or r.get("files") != []
+            or not isinstance(r.get("summary"), str) or not r["summary"].strip() for r in results.values()):
+        raise ValueError(f"Incomplete combined validation report from {name}")
+    return results
+
+
+def changed_paths(before, after):
+    return {p for p in before.keys() | after.keys()
+            if p not in before or p not in after or before[p] != after[p]}
+
+
+def build_batch(tasks, first, last, directory, resume):
+    journal = directory / "pending-builds.json"
+    head = git("rev-parse", "HEAD").strip()
+    text = PLAN.read_text(encoding="utf-8")
+    current = snapshot()
+    active = [t for t in tasks.values() if t.states[0] != "todo" and t.states[-1] != "done"]
+    if journal.exists():
+        batch = json.loads(journal.read_text(encoding="utf-8"))
+        if not resume or (batch["range"], batch["head"], batch["plan"], batch["files"]) != (
+                [first, last], head, text, current):
+            raise ValueError("Resume the same pending build range with unchanged HEAD, checklist and files")
+        return batch
+    setup = SETUP
+    batch = {"range": [first, last], "head": head, "plan": text, "files": current,
+             "setup": sorted(set(current) & setup), "built": []}
+    if active:
+        if not resume or len(active) != 1 or not first <= active[0].number <= last or active[0].states[1] != "done":
+            raise ValueError("Expected one previously built task in the requested range")
+        task = active[0]
+        prior = json.loads((directory / f"{task.number:03}.json").read_text(encoding="utf-8"))
+        if (prior["head"] != head or prior["plan"] != text or
+                changed_paths(prior["files"], current) - setup):
+            raise ValueError("Previously built task changed; inspect before deferring validation")
+        task.states[2] = "todo"
+        batch["plan"] = text.replace(task.row, task.render(), 1)
+        task.row = task.render()
+        checkpoint(batch, directory, task, prior["files"])
+        write(PLAN, batch["plan"])
+    elif current.keys() - setup or resume or git("diff", "HEAD", "--", PLAN.as_posix()):
+        raise ValueError("Start build-only work from a clean checkout")
+    write(journal, json.dumps(batch))
+    return batch
+
+
+def checkpoint(batch, directory, task, paths):
+    # Overlapping edits need their own pre-validation versions, not just final hashes.
+    contents = {p: base64.b64encode(Path(p).read_bytes()).decode("ascii")
+                if batch["files"][p] is not None else None for p in paths}
+    write(directory / f"{task.number:03}-build.json", json.dumps(contents))
+    batch["built"].append(task.number)
+
+
+def validate_batch(queue, context, model, directory, first, last, resume, combine=False):
+    pending = directory / "pending-builds.json"
+    batch = json.loads(pending.read_text(encoding="utf-8"))
+    files = snapshot()
+    # The controller itself may have been upgraded after the build-only run.
+    allowed = SETUP.intersection(batch["setup"])
+    start, end = batch["range"]
+    if (not start <= first <= last <= end or last >= 41
+            or (not combine and batch["range"] != [first, last])
+            or changed_paths(batch["files"], files) - allowed
+            or any(t.number not in batch["built"] or t.states[1] != "done" for t in queue)):
+        raise ValueError("Expected the original deferred range and unchanged built files")
+    if not resume and any(t.states[2] == "doing" for t in queue):
+        raise ValueError("Inspect interrupted validation before --resume")
+
+    for group in ([queue] if combine else [[t] for t in queue]):
+        states = {}
+        failed = set()
+        for task in group:
+            key = f"{task.number:03}"
+            state = json.loads((directory / f"{key}.json").read_text(encoding="utf-8"))
+            if state["head"] != batch["head"] or "B" not in state["reports"]:
+                raise ValueError(f"Missing matching build for {task.key}")
+            state["baseline"] = files
+            states[key] = state
+        for status in ("doing", "done"):
+            if (git("rev-parse", "HEAD").strip() != batch["head"] or snapshot() != files
+                    or PLAN.read_text(encoding="utf-8") != batch["plan"]):
+                raise ValueError("HEAD, checklist or files changed during validation")
+            for task in group:
+                key = f"{task.number:03}"
+                task.states[2] = status
+                row = task.render()
+                if status == "done":
+                    result = results[key]
+                    if task.needs & failed:
+                        result = {"ok": False, "summary": "Blocked by failed prerequisite", "files": []}
+                    if not result["ok"]:
+                        failed.add(task.number)
+                        task.states[2] = "doing"
+                        write(directory / f"{key}-feedback.json", json.dumps(result))
+                        continue
+                    states[key]["reports"]["V"] = result
+                    row = verified_row(task, result)
+                batch["plan"] = batch["plan"].replace(task.row, row, 1)
+                task.row = row
+            parse(batch["plan"])
+            for key, state in states.items():
+                state.update(plan=batch["plan"], files=files)
+                write(directory / f"{key}.json", json.dumps(state))
+            write(pending, json.dumps(batch))
+            write(PLAN, batch["plan"])
+            if status == "doing":
+                if combine:
+                    results = combined_worker(context, group, model, states, directory)
+                else:
+                    key = f"{group[0].number:03}"
+                    results = {key: worker(context, group[0], "V", model, states[key], directory)}
+        for task in group:
+            if task.number not in failed:
+                print(f"{task.key} validated; not committed", flush=True)
+        if failed:
+            raise ValueError("Validation failed or blocked: " + ", ".join(f"{n:03}" for n in sorted(failed)))
+    tasks = parse(batch["plan"])
+    if all(tasks[n].states[2] == "done" for n in range(start, end + 1)):
+        pending.replace(directory / f"validated-{uuid.uuid4().hex}.json")
+
+
+def verified_row(task, report):
+    evidence = " ".join(report["summary"].split()).replace("|", "&#124;")
+    return task.render()[:-2] + f" Verified: {date.today()} — {evidence} |"
+
+
+def execute(task, context, models, directory, resume, retry_build, batch=None):
     text = PLAN.read_text(encoding="utf-8")
     journal = directory / f"{task.number:03}.json"
     deferred = directory / "deferred.json"
     feedback = directory / f"{task.number:03}-feedback.json"
     head = git("rev-parse", "HEAD").strip()
-    if task.states == ["todo"] * 3:
+    if batch is not None:
+        if (head, text, snapshot()) != (batch["head"], batch["plan"], batch["files"]):
+            raise ValueError("Unexpected changes between deferred builds")
+        if task.states == ["todo"] * 3:
+            state = {"head": head, "reports": {}, "files": batch["files"], "baseline": batch["files"]}
+        else:
+            state = json.loads(journal.read_text(encoding="utf-8"))
+            if not resume or state["plan"] != text or state["files"] != batch["files"]:
+                raise ValueError("Inspect interrupted build before resuming")
+    elif task.states == ["todo"] * 3:
         dirty = git("status", "--porcelain")
         if dirty and not (dirty.strip() == f"M {PLAN.as_posix()}" and deferred.exists()
                           and json.loads(deferred.read_text(encoding="utf-8")) == [head, text]):
@@ -231,8 +403,11 @@ def execute(task, context, models, directory, resume, retry_build):
         state["plan"] = text
         write(journal, json.dumps(state))
         write(PLAN, text)
+        if batch is not None:
+            batch.update(plan=text, files=state["files"])
+            write(directory / "pending-builds.json", json.dumps(batch))
 
-    for i, phase in enumerate(PHASES):
+    for i, phase in enumerate(PHASES if batch is None else "AB"):
         if task.states[i] == "done":
             continue
         task.states[i] = "doing"
@@ -240,8 +415,11 @@ def execute(task, context, models, directory, resume, retry_build):
         data = worker(context, task, phase, models[i], state, directory)
         current = snapshot()
         if phase == "B":
-            if sorted(current) != sorted(data.get("files", [])):
+            paths = changed_paths(state.get("baseline", {}), current)
+            if sorted(paths) != sorted(data.get("files", [])):
                 raise ValueError("Build manifest differs from Git changes; review before resuming")
+            if batch is not None and (paths.intersection(batch["setup"]) or state["baseline"].keys() - current.keys()):
+                raise ValueError("Build changed controller setup or removed prior changes")
             state["files"] = current
         elif current != state["files"]:
             raise ValueError(f"Unexpected repository edits during {phase}")
@@ -253,23 +431,31 @@ def execute(task, context, models, directory, resume, retry_build):
             task.needs.update(dependencies)
             tasks[task.number] = task
             check_graph(tasks)
-            if any(tasks[n].states[-1] != "done" for n in task.needs):
+            if any(tasks[n].states[-1] != "done" and (batch is None or n not in batch["built"])
+                   for n in task.needs):
                 # Re-analyze against the completed prerequisites before building.
                 task.states[0] = "todo"
                 update()
-                write(deferred, json.dumps([head, text]))
+                if batch is None:
+                    write(deferred, json.dumps([head, text]))
                 print(f"Deferred {task.key}; dependencies: {task.dependencies()}", flush=True)
                 return
         state["reports"][phase] = data
+        if batch is not None and phase == "B":
+            batch["files"] = current
+            checkpoint(batch, directory, task, paths)
         if phase != "V":
             task.states[i] = "done"
             update()
 
+    if batch is not None:
+        print(f"{task.key} built; validation pending", flush=True)
+        return
+
     if git("rev-parse", "HEAD").strip() != head or PLAN.read_text(encoding="utf-8") != text:
         raise ValueError("HEAD or checklist changed during validation")
-    evidence = " ".join(state["reports"]["V"]["summary"].split()).replace("|", "&#124;")
     task.states[2] = "done"
-    final = text.replace(task.row, task.render()[:-2] + f" Verified: {date.today()} — {evidence} |", 1)
+    final = text.replace(task.row, verified_row(task, state["reports"]["V"]), 1)
     if task.key == "GATE-03":
         final = final.replace("Status: OPEN", f"Status: CLOSED ({date.today()})", 1)
     parse(final)
@@ -301,25 +487,40 @@ def main():
     parser.add_argument("--run", action="store_true", help="Launch allow-all workers and commit locally")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--retry-build", action="store_true")
+    parser.add_argument("--defer-validation", action="store_true", help="Analyze and build only; no commits")
+    parser.add_argument("--validate-only", action="store_true", help="Validate a deferred batch without committing")
+    parser.add_argument("--combine", action="store_true", help="Share one validation worker across the selected range")
     args = parser.parse_args()
+    if args.combine and not args.validate_only:
+        parser.error("--combine requires --validate-only")
     os.chdir(ROOT)
     tasks = parse(PLAN.read_text(encoding="utf-8"))
-    queue = schedule(tasks, args.first, args.last)
+    if args.validate_only and (args.defer_validation or args.analyze or args.build or args.retry_build):
+        parser.error("Validation only accepts --validate, --combine, --resume and --run")
+    if args.defer_validation and (args.retry_build or args.validate):
+        parser.error("Deferred builds do not accept --validate or --retry-build")
+    queue = schedule(tasks, args.first, args.last, args.defer_validation)
     for task in queue:
         print(f"{task.number:03} {task.key} {'/'.join(task.states)} needs {task.dependencies()} | {task.title}")
     if not queue:
         print("Range already complete")
         return
     if not args.run:
+        if args.combine:
+            print("Combined validation: one worker, shared tests and typecheck")
         print("Preview only; no workers or commits")
         return
-    models = (args.analyze, args.build, args.validate)
+    models = (args.analyze, args.build) if args.defer_validation else (args.analyze, args.build, args.validate)
+    if args.validate_only:
+        models = (args.validate,)
     if not all(models):
+        if args.validate_only:
+            parser.error("Provide --validate model ID")
         parser.error("Provide --analyze, --build and --validate model IDs")
     for model in models:
         model_args(model)
     active = [t for t in tasks.values() if t.states[0] != "todo" and t.states[-1] != "done"]
-    if active != ([queue[0]] if args.resume else []) or (args.retry_build and not args.resume):
+    if not (args.defer_validation or args.validate_only) and (active != ([queue[0]] if args.resume else []) or (args.retry_build and not args.resume)):
         parser.error("Resume exactly the interrupted task first; --retry-build requires --resume")
     context = desktop()
     directory = Path(git("rev-parse", "--absolute-git-dir").strip()) / "awapi-v0.6.0"
@@ -330,9 +531,16 @@ def main():
     try:
         if parse(PLAN.read_text(encoding="utf-8")) != tasks:
             raise ValueError("Checklist changed during startup; preview again")
+        batch = None
+        if args.validate_only:
+            return validate_batch(queue, context, args.validate, directory, args.first, args.last, args.resume, args.combine)
+        if args.defer_validation:
+            batch = build_batch(tasks, args.first, args.last, directory, args.resume)
+        elif (directory / "pending-builds.json").exists():
+            raise ValueError("Pending deferred builds must be reviewed together before validation")
         while queue:
-            execute(queue[0], context, models, directory, args.resume, args.retry_build)
-            queue = schedule(parse(PLAN.read_text(encoding="utf-8")), args.first, args.last)
+            execute(queue[0], context, models, directory, args.resume, args.retry_build, batch)
+            queue = schedule(parse(PLAN.read_text(encoding="utf-8")), args.first, args.last, args.defer_validation)
     finally:
         lock.unlink()
 

@@ -136,6 +136,108 @@ describe('useSessionPersistence', () => {
     act(() => { vi.advanceTimersByTime(800); });
     expect(mockSaveSession).not.toHaveBeenCalled();
   });
+
+  it('persists per-tab viewState and re-saves when viewStateVersion increments', () => {
+    const tabs = [{ id: '1', title: 'notes.md', filePath: '/notes.md', content: 'abc', isDirty: false }];
+    let currentViewState = { line: 5, column: 3, scrollTop: 80, scrollLeft: 0 };
+    const getTabViewState = (id: string) => (id === '1' ? currentViewState : undefined);
+
+    const { rerender } = renderHook(
+      ({ version }) =>
+        useSessionPersistence(tabs, '1', true, {
+          getTabViewState,
+          viewStateVersion: version,
+        }),
+      { initialProps: { version: 0 } },
+    );
+
+    act(() => { vi.advanceTimersByTime(800); });
+    expect(mockSaveSession).toHaveBeenCalledTimes(1);
+    expect((mockSaveSession.mock.calls[0][0] as SessionData).tabs[0].viewState).toEqual({
+      line: 5,
+      column: 3,
+      scrollTop: 80,
+      scrollLeft: 0,
+    });
+
+    currentViewState = { line: 22, column: 9, scrollTop: 420, scrollLeft: 15 };
+    rerender({ version: 1 });
+    act(() => { vi.advanceTimersByTime(800); });
+    expect(mockSaveSession).toHaveBeenCalledTimes(2);
+    expect((mockSaveSession.mock.calls[1][0] as SessionData).tabs[0].viewState).toEqual({
+      line: 22,
+      column: 9,
+      scrollTop: 420,
+      scrollLeft: 15,
+    });
+  });
+
+  it('flushes updated reading position immediately on beforeunload before debounce expires', () => {
+    const tabs = [{ id: '1', title: 'notes.md', filePath: '/notes.md', content: 'abc', isDirty: false }];
+    let currentViewState = { line: 1, column: 1, scrollTop: 0, scrollLeft: 0 };
+    const getTabViewState = (id: string) => (id === '1' ? currentViewState : undefined);
+
+    renderHook(() =>
+      useSessionPersistence(tabs, '1', true, {
+        getTabViewState,
+        viewStateVersion: 0,
+      }),
+    );
+
+    act(() => { vi.advanceTimersByTime(800); });
+    expect(mockSaveSession).toHaveBeenCalledTimes(1);
+    expect((mockSaveSession.mock.calls[0][0] as SessionData).tabs[0].viewState?.line).toBe(1);
+
+    // Cursor moves to line 42; window closes before viewStateVersion or 800ms debounce fires.
+    currentViewState = { line: 42, column: 7, scrollTop: 640, scrollLeft: 12 };
+    act(() => {
+      window.dispatchEvent(new Event('beforeunload'));
+      window.dispatchEvent(new Event('pagehide'));
+    });
+
+    // Flushed once with line 42, and pagehide does not duplicate the identical write.
+    expect(mockSaveSession).toHaveBeenCalledTimes(2);
+    expect((mockSaveSession.mock.calls[1][0] as SessionData).tabs[0].viewState).toEqual({
+      line: 42,
+      column: 7,
+      scrollTop: 640,
+      scrollLeft: 12,
+    });
+  });
+
+  it('uses saveSessionSync on close when available and flushes on unmount before debounce', () => {
+    const mockSaveSessionSync = vi.fn().mockReturnValue(true);
+    (window as any).electronAPI.saveSessionSync = mockSaveSessionSync;
+
+    const tabs = [{ id: '1', title: 'notes.md', filePath: '/notes.md', content: 'abc', isDirty: false }];
+    let currentViewState = { line: 42, column: 3, scrollTop: 300, scrollLeft: 0 };
+    const getTabViewState = (id: string) => (id === '1' ? currentViewState : undefined);
+
+    const { unmount } = renderHook(() =>
+      useSessionPersistence(tabs, '1', true, {
+        getTabViewState,
+        viewStateVersion: 0,
+      }),
+    );
+
+    expect(mockSaveSession).not.toHaveBeenCalled();
+    expect(mockSaveSessionSync).not.toHaveBeenCalled();
+
+    unmount();
+    expect(mockSaveSessionSync).toHaveBeenCalledOnce();
+    expect((mockSaveSessionSync.mock.calls[0][0] as SessionData).tabs[0].viewState).toEqual({
+      line: 42,
+      column: 3,
+      scrollTop: 300,
+      scrollLeft: 0,
+    });
+  });
+
+  it('does not wipe session on unmount before initial tabs are loaded', () => {
+    const { unmount } = renderHook(() => useSessionPersistence([], null, true));
+    unmount();
+    expect(mockSaveSession).not.toHaveBeenCalled();
+  });
 });
 
 // workaround: variable needed to satisfy TypeScript for destructured prop type

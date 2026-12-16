@@ -103,8 +103,12 @@ const mockEditorInstance = {
   trigger: vi.fn(),
   getValue: vi.fn(() => mockEditorValue),
   getPosition: vi.fn(() => mockCursorPosition),
+  getScrollTop: vi.fn(() => 0),
+  getScrollLeft: vi.fn(() => 0),
   getSelection: vi.fn(() => mockSelection),
   setPosition: vi.fn(),
+  setScrollTop: vi.fn(),
+  setScrollLeft: vi.fn(),
   setSelection: vi.fn(),
   revealLineInCenter: vi.fn(),
   focus: vi.fn(),
@@ -117,6 +121,7 @@ const mockEditorInstance = {
       },
     };
   }),
+  onDidScrollChange: vi.fn((_listener: (event: { scrollTop: number; scrollLeft: number }) => void) => ({ dispose: vi.fn() })),
   onDidChangeCursorPosition: vi.fn((listener: (event: { position: { lineNumber: number; column: number } }) => void) => {
     cursorPositionListener = listener;
     return {
@@ -205,10 +210,15 @@ describe('Editor Core Tests', () => {
       onSaveAllFiles: vi.fn(),
       onCloseTab: vi.fn(),
       onReopenClosedTab: vi.fn(),
+      onDuplicateTab: vi.fn(),
       onFind: vi.fn(),
       onReplace: vi.fn(),
       onFindInTabs: vi.fn(),
       onGoToLine: vi.fn(),
+      onQuickOpen: vi.fn(() => () => {}),
+      listQuickOpenFiles: vi.fn().mockResolvedValue({ ok: true, files: [], truncated: false, cancelled: false }),
+      cancelQuickOpen: vi.fn().mockResolvedValue(undefined),
+      getRecentEntries: vi.fn().mockResolvedValue({ recentFiles: [], recentFolders: [] }),
       onToggleWhitespace: vi.fn(),
       onToggleSplitView: vi.fn(),
       onToggleDiffView: vi.fn(),
@@ -248,6 +258,7 @@ describe('Editor Core Tests', () => {
       loadSession: vi.fn().mockResolvedValue(null), // no previous session by default
       loadSettings: vi.fn().mockResolvedValue({ sessionDir: null }),
       saveSettings: vi.fn().mockResolvedValue(true),
+      addRecentFolder: vi.fn().mockResolvedValue(undefined),
       setEditorPreferences: vi.fn().mockImplementation(async (patch: Record<string, unknown>) => ({
         fontFamily: null,
         fontSize: 14,
@@ -909,6 +920,92 @@ describe('Editor Core Tests', () => {
       fireEvent.click(getCloseButton());
       await waitFor(() => expect((window as any).electronAPI.saveFileDialog).toHaveBeenCalled());
       expect(screen.getByText(/dirty\.txt/)).toBeTruthy();
+    });
+  });
+
+  describe('Save As dialog path hints (UX-03)', () => {
+    it('passes the existing document path as defaultPath on Save As for a file-backed tab', async () => {
+      let saveAsCb: (() => Promise<void>) | null = null;
+      const api = (window as any).electronAPI;
+      api.onSaveAsFile = vi.fn((cb: () => Promise<void>) => { saveAsCb = cb; });
+      api.loadSession.mockResolvedValue({
+        activeTabId: 'tab-1',
+        tabs: [{
+          id: 'tab-1',
+          title: 'notes.md',
+          filePath: '/projects/docs/notes.md',
+          content: '# Hello',
+          isDirty: false,
+          eol: 'LF',
+        }],
+      });
+      api.readFile = vi.fn().mockResolvedValue({
+        filePath: '/projects/docs/notes.md',
+        content: '# Hello',
+        eol: 'LF',
+        encoding: 'utf-8',
+      });
+      api.saveFileDialog = vi.fn().mockResolvedValue('/projects/docs/notes-copy.md');
+
+      render(<ThemeProvider><App /></ThemeProvider>);
+      await waitFor(() => screen.getByText('notes.md'));
+
+      await act(async () => {
+        await saveAsCb?.();
+      });
+
+      expect(api.saveFileDialog).toHaveBeenCalledWith(
+        null,
+        '# Hello',
+        'LF',
+        undefined,
+        { defaultPath: '/projects/docs/notes.md', suggestedName: 'notes.md' },
+      );
+    });
+
+    it('passes only suggestedName on Save and Save As for an untitled tab', async () => {
+      let saveCb: (() => Promise<void>) | null = null;
+      let saveAsCb: (() => Promise<void>) | null = null;
+      const api = (window as any).electronAPI;
+      api.onSaveFile = vi.fn((cb: () => Promise<void>) => { saveCb = cb; });
+      api.onSaveAsFile = vi.fn((cb: () => Promise<void>) => { saveAsCb = cb; });
+      api.loadSession.mockResolvedValue({
+        activeTabId: 'tab-1',
+        tabs: [{
+          id: 'tab-1',
+          title: 'Untitled',
+          filePath: null,
+          content: 'draft',
+          isDirty: true,
+          eol: 'LF',
+        }],
+      });
+      api.saveFileDialog = vi.fn().mockResolvedValue(null);
+
+      render(<ThemeProvider><App /></ThemeProvider>);
+      await waitFor(() => screen.getByText(/Untitled/));
+
+      await act(async () => {
+        await saveCb?.();
+      });
+      expect(api.saveFileDialog).toHaveBeenLastCalledWith(
+        null,
+        'draft',
+        'LF',
+        undefined,
+        { suggestedName: 'Untitled' },
+      );
+
+      await act(async () => {
+        await saveAsCb?.();
+      });
+      expect(api.saveFileDialog).toHaveBeenLastCalledWith(
+        null,
+        'draft',
+        'LF',
+        undefined,
+        { suggestedName: 'Untitled' },
+      );
     });
   });
 
@@ -2691,6 +2788,30 @@ describe('Editor Core Tests', () => {
         await waitFor(() => screen.getByTestId('explorer-folder-section'));
         expect(api.setSidebarPanelVisibility).toHaveBeenLastCalledWith(ALL_VISIBLE);
       });
+
+      it('records recent folders on favorite clicks, but not on startup restore or go-up navigation', async () => {
+        const api = setupApi({
+          explorerVisible: true,
+          explorerFolderPath: '/workspace/proj',
+          favoriteFolders: ['/workspace/fav-dir'],
+        });
+        api.addRecentFolder = vi.fn().mockResolvedValue(undefined);
+
+        render(<ThemeProvider><App /></ThemeProvider>);
+        await waitFor(() => screen.getByTestId('explorer-favorite-item-fav-dir'));
+
+        // Restoring explorerFolderPath at startup must not record a recent folder.
+        expect(api.addRecentFolder).not.toHaveBeenCalled();
+
+        // Clicking Go Up changes root without recording a recent folder.
+        fireEvent.click(screen.getByTestId('explorer-parent-folder-btn'));
+        expect(api.addRecentFolder).not.toHaveBeenCalled();
+
+        // Clicking a favorite folder explicitly records it in recent folders.
+        fireEvent.click(screen.getByTestId('explorer-favorite-item-fav-dir'));
+        expect(api.addRecentFolder).toHaveBeenCalledTimes(1);
+        expect(api.addRecentFolder).toHaveBeenCalledWith('/workspace/fav-dir');
+      });
     });
 
     it('toggles File Explorer from the toolbar and View menu, opens a tab folder from the tab context menu, and opens files on click', async () => {
@@ -3295,7 +3416,9 @@ describe('Editor Core Tests', () => {
         renderWhitespace: 'boundary',
         renderControlCharacters: true,
       });
-      expect(mockModelUpdateOptions).toHaveBeenCalledWith({ tabSize: 2, insertSpaces: false });
+      await waitFor(() =>
+        expect(mockModelUpdateOptions).toHaveBeenCalledWith({ tabSize: 2, insertSpaces: false }),
+      );
 
       // Toolbar wrap toggle persists via setEditorPreferences.
       fireEvent.click(screen.getByTestId('word-wrap-toggle'));
@@ -3572,6 +3695,510 @@ describe('Editor Core Tests', () => {
         tabSize: 4,
         insertSpaces: true,
         detectIndentation: true,
+      });
+    });
+  });
+
+  describe('layout and reading position restoration', () => {
+    it('restores split mode, secondary tab, and split ratio from settings and persists sash drags', async () => {
+      const saveSettings = vi.fn().mockResolvedValue(true);
+      (window as any).electronAPI.saveSettings = saveSettings;
+      (window as any).electronAPI.loadSession = vi.fn().mockResolvedValue({
+        activeTabId: 'tab-a',
+        tabs: [
+          { id: 'tab-a', title: 'alpha.ts', filePath: '/alpha.ts', content: 'const a = 1;', isDirty: true },
+          { id: 'tab-b', title: 'beta.ts', filePath: '/beta.ts', content: 'const b = 2;', isDirty: true },
+        ],
+      });
+      (window as any).electronAPI.loadSettings = vi.fn().mockResolvedValue({
+        sessionDir: null,
+        editorLayout: { viewMode: 'split', secondaryTabId: 'tab-b', splitRatio: 0.65 },
+      });
+
+      render(
+        <ThemeProvider>
+          <App />
+        </ThemeProvider>,
+      );
+
+      const splitContainer = await screen.findByTestId('split-view-container');
+      expect(splitContainer.getAttribute('data-split-ratio')).toBe('0.6500');
+      expect(screen.getByTestId('split-left-pane').style.flex).toContain('65%');
+
+      vi.spyOn(splitContainer, 'getBoundingClientRect').mockReturnValue({
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 600,
+        width: 1000,
+        height: 600,
+        toJSON: () => ({}),
+      });
+
+      const sash = screen.getByTestId('split-pane-sash');
+      fireEvent.mouseDown(sash, { button: 0, clientX: 650 });
+      fireEvent.mouseMove(window, { clientX: 400 });
+      fireEvent.mouseUp(window);
+
+      await waitFor(() => {
+        expect(splitContainer.getAttribute('data-split-ratio')).toBe('0.4000');
+        expect(saveSettings).toHaveBeenCalledWith(
+          expect.objectContaining({
+            editorLayout: {
+              viewMode: 'split',
+              secondaryTabId: 'tab-b',
+              splitRatio: 0.4,
+            },
+          }),
+        );
+      });
+    });
+
+    it('falls back to single view when the persisted secondary tab is missing', async () => {
+      (window as any).electronAPI.loadSession = vi.fn().mockResolvedValue({
+        activeTabId: 'tab-a',
+        tabs: [
+          { id: 'tab-a', title: 'alpha.ts', filePath: '/alpha.ts', content: 'const a = 1;', isDirty: true },
+        ],
+      });
+      (window as any).electronAPI.loadSettings = vi.fn().mockResolvedValue({
+        sessionDir: null,
+        editorLayout: { viewMode: 'split', secondaryTabId: 'removed-tab', splitRatio: 0.6 },
+      });
+
+      render(
+        <ThemeProvider>
+          <App />
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => screen.getByText(/alpha\.ts/));
+      expect(screen.queryByTestId('split-view-container')).toBeNull();
+    });
+
+    it('restores and clamps cursor and scroll position on mount after a file was shortened on disk', async () => {
+      const shortModel = getOrCreateMockModel('short.txt') as any;
+      shortModel.getLineCount = vi.fn(() => 3);
+      shortModel.getLineMaxColumn = vi.fn((line: number) => (line === 3 ? 6 : 12));
+      (mockEditorInstance as any).getScrollHeight = vi.fn(() => 60);
+      (mockEditorInstance as any).getScrollWidth = vi.fn(() => 120);
+      (mockEditorInstance as any).getLayoutInfo = vi.fn(() => ({ height: 400, width: 800, contentWidth: 740 }));
+
+      (window as any).electronAPI.readFile = vi.fn().mockResolvedValue({
+        filePath: '/short.txt',
+        content: 'line1\nline2\n12345',
+        eol: 'LF',
+        encoding: 'utf-8',
+      });
+      (window as any).electronAPI.loadSession = vi.fn().mockResolvedValue({
+        activeTabId: 'tab-short',
+        tabs: [
+          {
+            id: 'tab-short',
+            title: 'short.txt',
+            filePath: '/short.txt',
+            content: '',
+            isDirty: false,
+            viewState: { line: 45, column: 30, scrollTop: 900, scrollLeft: 500 },
+          },
+        ],
+      });
+
+      try {
+        render(
+          <ThemeProvider>
+            <App />
+          </ThemeProvider>,
+        );
+
+        await waitFor(() => {
+          expect(mockEditorInstance.setPosition).toHaveBeenCalledWith({ lineNumber: 3, column: 6 });
+          expect(mockEditorInstance.setScrollTop).toHaveBeenCalledWith(0);
+          expect(mockEditorInstance.setScrollLeft).toHaveBeenCalledWith(0);
+        });
+        expect(screen.getByTestId('status-cursor-position').textContent).toContain('Ln 3, Col 6');
+      } finally {
+        delete (mockEditorInstance as any).getScrollHeight;
+        delete (mockEditorInstance as any).getScrollWidth;
+        delete (mockEditorInstance as any).getLayoutInfo;
+      }
+    });
+
+    it('flushes cursor and scroll position immediately on close before debounce elapses', async () => {
+      let cursorListener: ((event: { position: { lineNumber: number; column: number } }) => void) | undefined;
+      let scrollListener: ((event: { scrollTop: number; scrollLeft: number }) => void) | undefined;
+      const cursorSpy = vi.spyOn(mockEditorInstance, 'onDidChangeCursorPosition').mockImplementation(
+        (cb: (event: { position: { lineNumber: number; column: number } }) => void) => {
+          cursorListener = cb;
+          return { dispose: vi.fn() };
+        },
+      );
+      const scrollSpy = vi.spyOn(mockEditorInstance, 'onDidScrollChange').mockImplementation(
+        (cb: (event: { scrollTop: number; scrollLeft: number }) => void) => {
+          scrollListener = cb;
+          return { dispose: vi.fn() };
+        },
+      );
+
+      const mockSaveSession = vi.fn().mockResolvedValue(true);
+      (window as any).electronAPI.saveSession = mockSaveSession;
+      (window as any).electronAPI.readFile = vi.fn().mockResolvedValue({
+        filePath: '/long.txt',
+        content: Array.from({ length: 60 }, (_, i) => `line ${i + 1}`).join('\n'),
+        eol: 'LF',
+        encoding: 'utf-8',
+      });
+      (window as any).electronAPI.loadSession = vi.fn().mockResolvedValue({
+        activeTabId: 'tab-long',
+        tabs: [
+          {
+            id: 'tab-long',
+            title: 'long.txt',
+            filePath: '/long.txt',
+            content: '',
+            isDirty: false,
+            viewState: { line: 1, column: 1, scrollTop: 0, scrollLeft: 0 },
+          },
+        ],
+      });
+
+      try {
+        const { unmount } = render(
+          <ThemeProvider>
+            <App />
+          </ThemeProvider>,
+        );
+
+        await waitFor(() => expect(cursorListener).toBeDefined());
+
+        // Move cursor to line 42 and scroll, then immediately close before any debounce fires.
+        act(() => {
+          cursorListener?.({ position: { lineNumber: 42, column: 5 } });
+          scrollListener?.({ scrollTop: 720, scrollLeft: 14 });
+          window.dispatchEvent(new Event('beforeunload'));
+        });
+
+        expect(mockSaveSession).toHaveBeenCalled();
+        const lastSaved = mockSaveSession.mock.calls[mockSaveSession.mock.calls.length - 1][0];
+        expect(lastSaved.tabs[0].viewState).toEqual({
+          line: 42,
+          column: 5,
+          scrollTop: 720,
+          scrollLeft: 14,
+        });
+
+        unmount();
+      } finally {
+        cursorSpy.mockRestore();
+        scrollSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('Quick Open (UX-05)', () => {
+    it('opens via menu:quickOpen, activates an existing tab without duplicating, opens a file via readFile, and reveals a selected folder', async () => {
+      let quickOpenCb: (() => void) | undefined;
+      const api = (window as any).electronAPI;
+      api.onQuickOpen = vi.fn((cb: () => void) => {
+        quickOpenCb = cb;
+        return () => {};
+      });
+      api.getRecentEntries = vi.fn().mockResolvedValue({
+        recentFiles: ['/workspace/recent-note.md'],
+        recentFolders: ['/workspace/recent-proj'],
+      });
+      api.listQuickOpenFiles = vi.fn().mockResolvedValue({
+        ok: true,
+        files: ['/workspace/alpha.ts', '/workspace/extra.ts'],
+        truncated: false,
+        cancelled: false,
+      });
+      api.readDirectory = vi.fn(async (dirPath: string) => ({
+        ok: true,
+        dirPath,
+        name: dirPath.split('/').pop() || dirPath,
+        entries: [],
+      }));
+      api.readFile = vi.fn(async (filePath: string) => ({
+        filePath,
+        content: `content of ${filePath}`,
+        eol: 'LF',
+        encoding: 'utf-8',
+      }));
+      api.loadSession.mockResolvedValue({
+        activeTabId: 'tab-a',
+        tabs: [
+          { id: 'tab-a', title: 'alpha.ts', filePath: '/workspace/alpha.ts', content: 'a', isDirty: false, eol: 'LF' },
+          { id: 'tab-b', title: 'beta.ts', filePath: '/workspace/beta.ts', content: 'b', isDirty: false, eol: 'LF' },
+        ],
+      });
+
+      render(<ThemeProvider><App /></ThemeProvider>);
+      await waitFor(() => screen.getByTestId('tab-title-tab-a'));
+
+      // Open Quick Open via menu:quickOpen.
+      act(() => {
+        quickOpenCb?.();
+      });
+      const input = await screen.findByTestId('quick-open-input');
+
+      // Select an already-open tab (beta.ts) -> activates tab-b without creating a duplicate.
+      fireEvent.change(input, { target: { value: 'beta' } });
+      await waitFor(() => {
+        const opts = screen.getAllByTestId('quick-open-option');
+        expect(opts[0].textContent).toContain('beta.ts');
+      });
+      fireEvent.keyDown(input, { key: 'Enter' });
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('quick-open-modal')).toBeNull();
+      });
+      expect(screen.getAllByTestId(/^tab-title-/)).toHaveLength(2);
+
+      // Reopen Quick Open and select a recent file -> opens via readFile.
+      act(() => {
+        quickOpenCb?.();
+      });
+      const input2 = await screen.findByTestId('quick-open-input');
+      fireEvent.change(input2, { target: { value: 'recent-note' } });
+      await waitFor(() => {
+        const opts = screen.getAllByTestId('quick-open-option');
+        expect(opts[0].textContent).toContain('recent-note.md');
+      });
+      fireEvent.keyDown(input2, { key: 'Enter' });
+
+      await waitFor(() => {
+        expect(api.readFile).toHaveBeenCalledWith('/workspace/recent-note.md', { trackRecent: true });
+      });
+      expect(screen.getAllByTestId(/^tab-title-/)).toHaveLength(3);
+
+      // Reopen Quick Open and select a recent folder -> reveals Explorer and records recent folder.
+      act(() => {
+        quickOpenCb?.();
+      });
+      const input3 = await screen.findByTestId('quick-open-input');
+      fireEvent.change(input3, { target: { value: 'recent-proj' } });
+      await waitFor(() => {
+        const opts = screen.getAllByTestId('quick-open-option');
+        expect(opts[0].textContent).toContain('recent-proj');
+      });
+      fireEvent.keyDown(input3, { key: 'Enter' });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('file-explorer-sidebar')).toBeTruthy();
+        expect(api.addRecentFolder).toHaveBeenCalledWith('/workspace/recent-proj');
+      });
+    });
+  });
+
+  describe('Duplicate Tab (UX-06)', () => {
+    it('copies unsaved edits, language, eol, and encoding into an independent untitled tab and prompts on Save', async () => {
+      let saveFileCb: (() => Promise<void> | void) | undefined;
+      const api = (window as any).electronAPI;
+      api.onSaveFile = vi.fn((cb: () => Promise<void> | void) => {
+        saveFileCb = cb;
+      });
+      api.saveFileDialog = vi.fn().mockResolvedValue('/tmp/notes-saved-copy.md');
+      api.readFile = vi.fn().mockResolvedValue({
+        filePath: '/work/notes.md',
+        content: 'original on disk',
+        eol: 'CRLF',
+        encoding: 'utf-16le',
+      });
+      api.loadSession = vi.fn().mockResolvedValue({
+        activeTabId: 'tab-1',
+        tabs: [
+          {
+            id: 'tab-1',
+            title: 'notes.md',
+            filePath: '/work/notes.md',
+            content: 'unsaved live edits',
+            isDirty: true,
+            language: 'markdown',
+            eol: 'CRLF',
+            encoding: 'utf-16le',
+          },
+          {
+            id: 'tab-2',
+            title: 'other.txt',
+            filePath: '/work/other.txt',
+            content: 'other content',
+            isDirty: true,
+            eol: 'LF',
+            encoding: 'utf-8',
+          },
+        ],
+      });
+
+      render(
+        <ThemeProvider>
+          <App />
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => screen.getByText(/notes\.md/));
+
+      // Right-click notes.md and click Duplicate Tab
+      const origTabTitle = screen.getByText(/notes\.md/);
+      fireEvent.contextMenu(origTabTitle.closest('div')!);
+      const duplicateItem = screen.getByTestId('tab-context-duplicate');
+      expect(duplicateItem.getAttribute('aria-disabled')).toBe('false');
+      fireEvent.click(duplicateItem);
+
+      await waitFor(() => {
+        expect(screen.getByText(/notes \(copy\)\.md/)).toBeTruthy();
+      });
+
+      // Inserted right after notes.md (before other.txt) and activated, with dirty marker (*)
+      const tabTitles = screen.getAllByTestId(/^tab-title-/).map(el => el.textContent?.trim());
+      expect(tabTitles).toEqual(['notes.md *', 'notes (copy).md *', 'other.txt *']);
+
+      // Editor props for the active duplicate have copied content, language, and distinct path
+      const latestProps = capturedEditorPropsList.at(-1);
+      expect(latestProps?.path).toBe('notes (copy).md');
+      expect(latestProps?.value).toBe('unsaved live edits');
+      expect(latestProps?.language).toBe('markdown');
+
+      // Status bar reflects copied EOL and encoding
+      expect(screen.getByText('CRLF')).toBeTruthy();
+      expect(screen.getByText('UTF-16 LE')).toBeTruthy();
+
+      // Editing the copy does not mutate the original
+      act(() => {
+        capturedEditorOnChange?.('copy-only edit');
+      });
+      await waitFor(() => {
+        expect(capturedEditorPropsList.at(-1)?.value).toBe('copy-only edit');
+      });
+
+      // Switch to original: still has its own unsaved edits and separate model path
+      fireEvent.click(screen.getByText(/notes\.md/));
+      await waitFor(() => {
+        expect(capturedEditorPropsList.at(-1)?.path).toBe('notes.md');
+        expect(capturedEditorPropsList.at(-1)?.value).toBe('unsaved live edits');
+      });
+
+      // Switch back to copy and trigger Save (Ctrl+S): must prompt with null path & suggestedName
+      fireEvent.click(screen.getByText(/notes \(copy\)\.md/));
+      await waitFor(() => {
+        expect(capturedEditorPropsList.at(-1)?.path).toBe('notes (copy).md');
+      });
+
+      await act(async () => {
+        await saveFileCb?.();
+      });
+
+      expect(api.saveFileDialog).toHaveBeenCalledTimes(1);
+      expect(api.saveFileDialog).toHaveBeenCalledWith(
+        null,
+        'copy-only edit',
+        'CRLF',
+        'utf-16le',
+        { suggestedName: 'notes (copy).md' },
+      );
+
+      // Only the copy's title updates; original remains untouched
+      await waitFor(() => {
+        expect(screen.getByText(/notes-saved-copy\.md/)).toBeTruthy();
+      });
+      fireEvent.click(screen.getByText(/notes\.md/));
+      await waitFor(() => {
+        expect(capturedEditorPropsList.at(-1)?.value).toBe('unsaved live edits');
+      });
+    });
+
+    it('increments copy titles on repeated duplicates and supports File menu IPC', async () => {
+      let duplicateTabCb: (() => void) | undefined;
+      const api = (window as any).electronAPI;
+      api.onDuplicateTab = vi.fn((cb: () => void) => {
+        duplicateTabCb = cb;
+      });
+      api.loadSession = vi.fn().mockResolvedValue({
+        activeTabId: 'tab-1',
+        tabs: [
+          {
+            id: 'tab-1',
+            title: 'Untitled',
+            filePath: null,
+            content: 'scratch',
+            isDirty: true,
+            eol: 'LF',
+            encoding: 'utf-8',
+          },
+        ],
+      });
+
+      render(
+        <ThemeProvider>
+          <App />
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => screen.getByTestId('tab-title-tab-1'));
+
+      act(() => {
+        duplicateTabCb?.();
+      });
+      await waitFor(() => {
+        expect(screen.getByText(/Untitled \(copy\)/)).toBeTruthy();
+      });
+
+      act(() => {
+        duplicateTabCb?.();
+      });
+      await waitFor(() => {
+        expect(screen.getByText(/Untitled \(copy 2\)/)).toBeTruthy();
+      });
+    });
+
+    it('disables Duplicate Tab for raster image tabs and allows SVG tabs', async () => {
+      const api = (window as any).electronAPI;
+      api.loadSession = vi.fn().mockResolvedValue({
+        activeTabId: 'tab-png',
+        tabs: [
+          {
+            id: 'tab-png',
+            title: 'photo.png',
+            filePath: '/img/photo.png',
+            content: '',
+            isDirty: false,
+          },
+          {
+            id: 'tab-svg',
+            title: 'icon.svg',
+            filePath: '/img/icon.svg',
+            content: '<svg></svg>',
+            isDirty: true,
+            eol: 'LF',
+            encoding: 'utf-8',
+          },
+        ],
+      });
+
+      render(
+        <ThemeProvider>
+          <App />
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => screen.getByText('photo.png'));
+
+      fireEvent.contextMenu(screen.getByText('photo.png').closest('div')!);
+      const pngDupItem = screen.getByTestId('tab-context-duplicate');
+      expect(pngDupItem.getAttribute('aria-disabled')).toBe('true');
+      fireEvent.click(pngDupItem);
+      expect(screen.queryByText('photo (copy).png')).toBeNull();
+      fireEvent.click(screen.getByTestId('tab-context-menu-backdrop'));
+
+      fireEvent.contextMenu(screen.getByTestId('tab-title-tab-svg').closest('div')!);
+      const svgDupItem = screen.getByTestId('tab-context-duplicate');
+      expect(svgDupItem.getAttribute('aria-disabled')).toBe('false');
+      fireEvent.click(svgDupItem);
+
+      await waitFor(() => {
+        expect(screen.getByText(/icon \(copy\)\.svg/)).toBeTruthy();
       });
     });
   });

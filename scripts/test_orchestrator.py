@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,6 +22,100 @@ class OrchestratorTests(unittest.TestCase):
 
         self.plan.write_text(runner.ROW.sub(reset, source), encoding="utf-8")
         self.tasks = runner.parse(self.plan.read_text(encoding="utf-8"))
+
+    def test_deferred_build_adopts_failed_validation_and_tracks_shared_files(self):
+        shared = self.directory / "shared.ts"
+        name = shared.as_posix()
+        shared.write_bytes(b"four")
+        task = self.tasks[4]
+        task.states = ["done", "done", "doing"]
+        text = self.plan.read_text(encoding="utf-8").replace(task.row, task.render())
+        self.plan.write_text(text, encoding="utf-8")
+        tasks = runner.parse(text)
+        prior = {"head": "abc", "plan": text, "files": {name: "four"}, "reports": {"B": {}}}
+        runner.write(self.directory / "004.json", json.dumps(prior))
+        phases = []
+
+        def work(context, task, phase, model, state, directory):
+            phases.append(phase)
+            if phase == "B":
+                shared.write_bytes(b"five")
+            return {"ok": True, "dependencies": [], "files": [name], "summary": "passed | tests"}
+
+        with patch.object(runner, "PLAN", self.plan), patch.object(runner, "git", return_value="abc") as git, \
+                patch.object(runner, "snapshot", side_effect=lambda: {name: shared.read_text()}), \
+                patch.object(runner, "worker", side_effect=work):
+            batch = runner.build_batch(tasks, 4, 5, self.directory, True)
+            self.assertEqual(runner.schedule(tasks, 4, 5, True), [tasks[5]])
+            runner.execute(tasks[5], None, "ab", self.directory, True, False, batch)
+            self.assertEqual(phases, ["A", "B"])
+            self.assertTrue(all(c.args[0] == "rev-parse" for c in git.call_args_list))
+            final = runner.parse(self.plan.read_text(encoding="utf-8"))
+            self.assertEqual([final[n].states for n in (4, 5)], [["done", "done", "todo"]] * 2)
+            self.assertEqual(runner.schedule(final, 4, 5, True), [])
+            self.assertEqual([t.number for t in runner.schedule(final, 4, 5)], [4, 5])
+            self.assertEqual(runner.build_batch(final, 4, 5, self.directory, True)["built"], [4, 5])
+            for n, expected in [(4, b"four"), (5, b"five")]:
+                saved = json.loads((self.directory / f"{n:03}-build.json").read_text())
+                self.assertEqual(runner.base64.b64decode(saved[name]), expected)
+            shared.write_bytes(b"unrelated")
+            with self.assertRaisesRegex(ValueError, "unchanged"):
+                runner.build_batch(final, 4, 5, self.directory, True)
+            queue = runner.schedule(final, 4, 5)
+            with self.assertRaisesRegex(ValueError, "unchanged"):
+                runner.validate_batch(queue, None, "v", self.directory, 4, 5, False)
+            shared.write_bytes(b"five")
+            with patch.object(runner, "worker", side_effect=[{"ok": True, "summary": "passed"}, ValueError("failed")]), \
+                    self.assertRaisesRegex(ValueError, "failed"):
+                runner.validate_batch(queue, None, "v", self.directory, 4, 5, False)
+            remaining = runner.schedule(runner.parse(self.plan.read_text(encoding="utf-8")), 4, 5)
+            self.assertEqual([t.number for t in remaining], [5])
+            runner.validate_batch(remaining, None, "v", self.directory, 4, 5, True)
+            self.assertEqual(phases, ["A", "B", "V"])
+            self.assertTrue(all(c.args[0] == "rev-parse" for c in git.call_args_list))
+            self.assertIn("passed &#124; tests", self.plan.read_text(encoding="utf-8"))
+            self.assertFalse((self.directory / "pending-builds.json").exists())
+
+    def test_combined_subset_keeps_paused_task_and_blocks_failed_dependencies(self):
+        text = self.plan.read_text(encoding="utf-8")
+        for n in range(2, 7):
+            task = self.tasks[n]
+            task.states = ["done", "done", "doing" if n == 2 else "todo"]
+            text = text.replace(task.row, task.render())
+            if n != 2:
+                runner.write(self.directory / f"{n:03}.json", json.dumps({"head": "abc", "reports": {"B": {}}}))
+        runner.write(self.plan, text)
+        pending = self.directory / "pending-builds.json"
+        runner.write(pending, json.dumps({"range": [1, 6], "head": "abc", "plan": text,
+                                          "files": {}, "setup": [], "built": [2, 3, 4, 5, 6]}))
+        results = {f"{n:03}": {"ok": n != 4, "summary": f"evidence {n}", "files": []} for n in range(3, 7)}
+        with patch.object(runner, "PLAN", self.plan), patch.object(runner, "git", return_value="abc"), \
+                patch.object(runner, "snapshot", return_value={}), patch.object(runner, "launch", return_value=results) as launch:
+            with self.assertRaisesRegex(ValueError, "004, 005"):
+                runner.validate_batch(runner.schedule(runner.parse(text), 3, 6), None, "v", self.directory,
+                                      3, 6, False, combine=True)
+            launch.assert_called_once()
+            current = runner.parse(self.plan.read_text(encoding="utf-8"))
+            self.assertEqual(current[2], runner.parse(text)[2])
+            self.assertEqual([t.number for t in runner.schedule(current, 3, 6)], [4, 5])
+            self.assertIn("evidence 6", current[6].row)
+            self.assertTrue(pending.exists())
+            launch.return_value = {"004": results["003"]}
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                runner.validate_batch(runner.schedule(current, 3, 6), None, "v", self.directory,
+                                      3, 6, True, combine=True)
+            launch.return_value = {k: dict(results[k], ok=True) for k in ("004", "005")}
+            runner.validate_batch(runner.schedule(current, 3, 6), None, "v", self.directory,
+                                  3, 6, True, combine=True)
+            self.assertTrue(pending.exists())
+            self.assertFalse(runner.schedule(runner.parse(self.plan.read_text(encoding="utf-8")), 3, 6))
+
+    def test_deferred_build_does_not_bypass_external_dependencies_or_gates(self):
+        self.tasks[4].states = ["done", "done", "todo"]
+        with self.assertRaisesRegex(ValueError, "004 UX-04"):
+            runner.schedule(self.tasks, 5, 5, True)
+        with self.assertRaisesRegex(ValueError, "gates"):
+            runner.schedule(self.tasks, 1, 41, True)
 
     def test_analysis_defers_before_build_and_preserves_existing_dependencies(self):
         task = self.tasks[1]

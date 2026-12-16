@@ -7,6 +7,8 @@ export interface LineEndingSelectorProps {
   eol: EolKind;
   /** Invoked with the newly selected EOL. */
   onChange: (eol: EolKind) => void;
+  /** Disables changing the line ending (e.g. when the active tab is read-only). */
+  disabled?: boolean;
   /** Theme colors (mirrors LanguageSelector shape). */
   colors: {
     background: string;
@@ -26,9 +28,13 @@ const OPTIONS: Array<{ id: EolKind; label: string; description: string }> = [
  * VS Code-style status bar line-ending selector. Shows the current EOL and
  * opens a small popover to switch between LF and CRLF.
  */
-const LineEndingSelector: React.FC<LineEndingSelectorProps> = ({ eol, onChange, colors }) => {
+const LineEndingSelector: React.FC<LineEndingSelectorProps> = ({ eol, onChange, disabled = false, colors }) => {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (disabled && open) setOpen(false);
+  }, [disabled, open]);
 
   // Close the popover when clicking outside.
   useEffect(() => {
@@ -43,6 +49,7 @@ const LineEndingSelector: React.FC<LineEndingSelectorProps> = ({ eol, onChange, 
   }, [open]);
 
   const handleSelect = (id: EolKind) => {
+    if (disabled) return;
     onChange(id);
     setOpen(false);
   };
@@ -51,12 +58,14 @@ const LineEndingSelector: React.FC<LineEndingSelectorProps> = ({ eol, onChange, 
     <div ref={containerRef} style={{ position: 'relative', marginLeft: 8 }}>
       <button
         data-testid="line-ending-selector-button"
-        onClick={() => setOpen(prev => !prev)}
-        title="Select End of Line Sequence"
+        disabled={disabled}
+        onClick={() => { if (!disabled) setOpen(prev => !prev); }}
+        title={disabled ? 'Line ending cannot be changed in read-only mode' : 'Select End of Line Sequence'}
         style={{
           padding: '2px 10px',
           fontSize: '12px',
-          cursor: 'pointer',
+          cursor: disabled ? 'not-allowed' : 'pointer',
+          opacity: disabled ? 0.55 : 1,
           borderRadius: '4px',
           border: `1px solid ${colors.tabHover}`,
           backgroundColor: open ? colors.tabActiveBackground : colors.tabBackground,

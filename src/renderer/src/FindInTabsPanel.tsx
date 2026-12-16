@@ -12,6 +12,7 @@ export interface SearchableTab {
   title: string;
   filePath: string | null;
   content: string;
+  readOnly?: boolean;
 }
 
 export interface SearchOptions {
@@ -180,16 +181,27 @@ export function replaceAllInTabs(
 ): {
   updatedByTabId: Record<string, { content: string; replacements: number }>;
   totalReplacements: number;
+  skippedReadOnlyTabs: number;
   error?: string;
 } {
   const { regex, error } = buildSearchRegex(query, options);
-  if (error) return { updatedByTabId: {}, totalReplacements: 0, error };
-  if (!regex) return { updatedByTabId: {}, totalReplacements: 0 };
+  if (error) return { updatedByTabId: {}, totalReplacements: 0, skippedReadOnlyTabs: 0, error };
+  if (!regex) return { updatedByTabId: {}, totalReplacements: 0, skippedReadOnlyTabs: 0 };
 
   const updatedByTabId: Record<string, { content: string; replacements: number }> = {};
   let totalReplacements = 0;
+  let skippedReadOnlyTabs = 0;
 
   for (const tab of tabs) {
+    if (tab.readOnly) {
+      const hasMatch = tab.content.split('\n').some(line => {
+        regex.lastIndex = 0;
+        const m = regex.exec(line);
+        return m !== null && m[0].length > 0;
+      });
+      if (hasMatch) skippedReadOnlyTabs++;
+      continue;
+    }
     let tabCount = 0;
     const nextContent = tab.content
       .split('\n')
@@ -218,7 +230,7 @@ export function replaceAllInTabs(
     }
   }
 
-  return { updatedByTabId, totalReplacements };
+  return { updatedByTabId, totalReplacements, skippedReadOnlyTabs };
 }
 
 interface FindInTabsPanelProps {
@@ -288,11 +300,19 @@ const FindInTabsPanel: React.FC<FindInTabsPanelProps> = ({
       useRegex,
     });
     if (result.error) return;
+    const skippedSuffix =
+      result.skippedReadOnlyTabs > 0
+        ? ` (skipped ${result.skippedReadOnlyTabs} read-only tab${result.skippedReadOnlyTabs === 1 ? '' : 's'})`
+        : '';
     if (result.totalReplacements > 0) {
       onReplaceAllInTabs(result.updatedByTabId);
       const tabCount = Object.keys(result.updatedByTabId).length;
       setStatusMessage(
-        `Replaced ${result.totalReplacements} occurrence${result.totalReplacements === 1 ? '' : 's'} across ${tabCount} tab${tabCount === 1 ? '' : 's'}.`,
+        `Replaced ${result.totalReplacements} occurrence${result.totalReplacements === 1 ? '' : 's'} across ${tabCount} tab${tabCount === 1 ? '' : 's'}${skippedSuffix}.`,
+      );
+    } else if (result.skippedReadOnlyTabs > 0) {
+      setStatusMessage(
+        `Skipped ${result.skippedReadOnlyTabs} read-only tab${result.skippedReadOnlyTabs === 1 ? '' : 's'}; no writable matches replaced.`,
       );
     } else {
       setStatusMessage('No matches found to replace.');

@@ -30,6 +30,7 @@ export interface CsvGridEditorProps {
   content: string;
   filename?: string | null;
   eol?: EolKind;
+  readOnly?: boolean;
   onChange: (nextContent: string) => void;
   onSwitchToTextView?: () => void;
   onCursorChange?: (row: number, col: number) => void;
@@ -46,6 +47,7 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
   content,
   filename,
   eol = 'LF',
+  readOnly = false,
   onChange,
   onSwitchToTextView,
   onCursorChange,
@@ -117,6 +119,7 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
   const eolSeq: '\n' | '\r\n' = eol === 'CRLF' ? '\r\n' : '\n';
 
   const commitGrid = (nextGrid: string[][], sep: CsvSeparator = activeSeparator) => {
+    if (readOnly) return;
     const serialized = serializeCsv(nextGrid, sep, eolSeq);
     if (serialized === content) return;
     setUndoStack(prev => {
@@ -133,25 +136,26 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
   }, [onCursorChange]);
 
   const handleUndo = useCallback(() => {
-    if (undoStack.length === 0) return;
+    if (readOnly || undoStack.length === 0) return;
     const previous = undoStack[undoStack.length - 1];
     setUndoStack(prev => prev.slice(0, -1));
     setRedoStack(prev => [...prev, { content, selectedCell }]);
     onChange(previous.content);
     selectCell(previous.selectedCell.row, previous.selectedCell.col);
-  }, [undoStack, content, selectedCell, onChange, selectCell]);
+  }, [readOnly, undoStack, content, selectedCell, onChange, selectCell]);
 
   const handleRedo = useCallback(() => {
-    if (redoStack.length === 0) return;
+    if (readOnly || redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
     setRedoStack(prev => prev.slice(0, -1));
     setUndoStack(prev => [...prev, { content, selectedCell }]);
     onChange(next.content);
     selectCell(next.selectedCell.row, next.selectedCell.col);
-  }, [redoStack, content, selectedCell, onChange, selectCell]);
+  }, [readOnly, redoStack, content, selectedCell, onChange, selectCell]);
 
   // Global keyboard shortcuts for Undo (Ctrl+Z / Cmd+Z) and Redo (Ctrl+Y / Cmd+Shift+Z / Ctrl+Shift+Z)
   useEffect(() => {
+    if (readOnly) return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
       const isMod = e.ctrlKey || e.metaKey;
       if (!isMod || e.altKey) return;
@@ -198,9 +202,10 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('beforeinput', onBeforeInput as EventListener, true);
     };
-  }, [undoStack.length, redoStack.length, handleUndo, handleRedo]);
+  }, [readOnly, undoStack.length, redoStack.length, handleUndo, handleRedo]);
 
   const handleCellChange = (rowIndex: number, colIndex: number, value: string) => {
+    if (readOnly) return;
     const nextGrid = grid.map((row, rIdx) =>
       rIdx === rowIndex
         ? row.map((cell, cIdx) => (cIdx === colIndex ? value : cell))
@@ -210,6 +215,7 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
   };
 
   const handleAddRowBelow = () => {
+    if (readOnly) return;
     const emptyRow = Array.from({ length: colCount }, () => '');
     const insertIdx = Math.min(grid.length, Math.max(0, selectedCell.row + 1));
     const nextGrid = [
@@ -222,6 +228,7 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
   };
 
   const handleDeleteSelectedRow = () => {
+    if (readOnly) return;
     if (grid.length <= 1) {
       commitGrid([Array.from({ length: colCount }, () => '')]);
       return;
@@ -233,6 +240,7 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
   };
 
   const handleAddColumnRight = () => {
+    if (readOnly) return;
     const insertCol = Math.min(colCount, Math.max(0, selectedCell.col + 1));
     const nextGrid = grid.map(row => [
       ...row.slice(0, insertCol),
@@ -244,6 +252,7 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
   };
 
   const handleDeleteSelectedColumn = () => {
+    if (readOnly) return;
     if (colCount <= 1) {
       commitGrid(grid.map(() => ['']));
       return;
@@ -273,7 +282,7 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
   };
 
   const handleApplySortToFile = () => {
-    if (!sortState) return;
+    if (readOnly || !sortState) return;
     const sorted = sortCsvGridByColumn(grid, sortState.colIndex, sortState.direction, hasHeader);
     commitGrid(sorted);
     setSortState(null);
@@ -477,7 +486,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
               <button
                 data-testid="csv-apply-sort-button"
                 onClick={handleApplySortToFile}
-                title="Write the current visual sort order permanently into the CSV content"
+                disabled={readOnly}
+                title={readOnly ? 'Read-only mode: cannot modify CSV content' : 'Write the current visual sort order permanently into the CSV content'}
                 style={{
                   padding: '3px 8px',
                   fontSize: '11px',
@@ -485,7 +495,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
                   border: `1px solid ${colors.tabBorder}`,
                   backgroundColor: colors.background,
                   color: colors.foreground,
-                  cursor: 'pointer',
+                  cursor: readOnly ? 'not-allowed' : 'pointer',
+                  opacity: readOnly ? 0.45 : 1,
                 }}
               >
                 Apply Sort
@@ -512,7 +523,7 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
           <button
             data-testid="csv-undo-button"
             onClick={handleUndo}
-            disabled={undoStack.length === 0}
+            disabled={readOnly || undoStack.length === 0}
             title="Undo (Ctrl+Z / Cmd+Z)"
             style={{
               padding: '3px 8px',
@@ -521,8 +532,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
               border: `1px solid ${borderColor}`,
               backgroundColor: colors.background,
               color: colors.foreground,
-              cursor: undoStack.length > 0 ? 'pointer' : 'not-allowed',
-              opacity: undoStack.length > 0 ? 1 : 0.45,
+              cursor: !readOnly && undoStack.length > 0 ? 'pointer' : 'not-allowed',
+              opacity: !readOnly && undoStack.length > 0 ? 1 : 0.45,
             }}
           >
             ↶ Undo
@@ -530,7 +541,7 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
           <button
             data-testid="csv-redo-button"
             onClick={handleRedo}
-            disabled={redoStack.length === 0}
+            disabled={readOnly || redoStack.length === 0}
             title="Redo (Ctrl+Y / Cmd+Shift+Z)"
             style={{
               padding: '3px 8px',
@@ -539,8 +550,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
               border: `1px solid ${borderColor}`,
               backgroundColor: colors.background,
               color: colors.foreground,
-              cursor: redoStack.length > 0 ? 'pointer' : 'not-allowed',
-              opacity: redoStack.length > 0 ? 1 : 0.45,
+              cursor: !readOnly && redoStack.length > 0 ? 'pointer' : 'not-allowed',
+              opacity: !readOnly && redoStack.length > 0 ? 1 : 0.45,
             }}
           >
             ↷ Redo
@@ -548,7 +559,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
           <button
             data-testid="csv-add-row-button"
             onClick={handleAddRowBelow}
-            title="Insert a new row below the selected row"
+            disabled={readOnly}
+            title={readOnly ? 'Read-only mode: editing disabled' : 'Insert a new row below the selected row'}
             style={{
               padding: '3px 8px',
               fontSize: '11px',
@@ -556,7 +568,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
               border: `1px solid ${borderColor}`,
               backgroundColor: colors.background,
               color: colors.foreground,
-              cursor: 'pointer',
+              cursor: readOnly ? 'not-allowed' : 'pointer',
+              opacity: readOnly ? 0.45 : 1,
             }}
           >
             + Row
@@ -564,7 +577,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
           <button
             data-testid="csv-delete-row-button"
             onClick={handleDeleteSelectedRow}
-            title="Delete the currently selected row"
+            disabled={readOnly}
+            title={readOnly ? 'Read-only mode: editing disabled' : 'Delete the currently selected row'}
             style={{
               padding: '3px 8px',
               fontSize: '11px',
@@ -572,7 +586,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
               border: `1px solid ${borderColor}`,
               backgroundColor: colors.background,
               color: colors.foreground,
-              cursor: 'pointer',
+              cursor: readOnly ? 'not-allowed' : 'pointer',
+              opacity: readOnly ? 0.45 : 1,
             }}
           >
             - Row
@@ -580,7 +595,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
           <button
             data-testid="csv-add-col-button"
             onClick={handleAddColumnRight}
-            title="Insert a new column to the right of the selected column"
+            disabled={readOnly}
+            title={readOnly ? 'Read-only mode: editing disabled' : 'Insert a new column to the right of the selected column'}
             style={{
               padding: '3px 8px',
               fontSize: '11px',
@@ -588,7 +604,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
               border: `1px solid ${borderColor}`,
               backgroundColor: colors.background,
               color: colors.foreground,
-              cursor: 'pointer',
+              cursor: readOnly ? 'not-allowed' : 'pointer',
+              opacity: readOnly ? 0.45 : 1,
             }}
           >
             + Col
@@ -596,7 +613,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
           <button
             data-testid="csv-delete-col-button"
             onClick={handleDeleteSelectedColumn}
-            title="Delete the currently selected column"
+            disabled={readOnly}
+            title={readOnly ? 'Read-only mode: editing disabled' : 'Delete the currently selected column'}
             style={{
               padding: '3px 8px',
               fontSize: '11px',
@@ -604,7 +622,8 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
               border: `1px solid ${borderColor}`,
               backgroundColor: colors.background,
               color: colors.foreground,
-              cursor: 'pointer',
+              cursor: readOnly ? 'not-allowed' : 'pointer',
+              opacity: readOnly ? 0.45 : 1,
             }}
           >
             - Col
@@ -713,6 +732,7 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
                           data-testid={`csv-header-input-${colIndex}`}
                           aria-label={`Column ${colLetter} header`}
                           value={headerValue}
+                          readOnly={readOnly}
                           placeholder={colLetter}
                           onFocus={() => selectCell(0, colIndex)}
                           onChange={e => handleCellChange(0, colIndex, e.target.value)}
@@ -848,6 +868,7 @@ const CsvGridEditor: React.FC<CsvGridEditorProps> = ({
                               data-testid={`csv-cell-${actualRowIdx}-${colIndex}`}
                               aria-label={`Row ${displayRowNum} Column ${getColumnLetter(colIndex)}`}
                               value={cellValue}
+                              readOnly={readOnly}
                               onFocus={() => selectCell(actualRowIdx, colIndex)}
                               onChange={e =>
                                 handleCellChange(actualRowIdx, colIndex, e.target.value)

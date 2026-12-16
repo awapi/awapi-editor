@@ -39,7 +39,7 @@ export const electronAPI = {
     content: string,
     eol?: 'LF' | 'CRLF',
     encoding?: EncodingKind,
-    options?: { defaultPath?: string; suggestedName?: string },
+    options?: { defaultPath?: string; suggestedName?: string; disallowOverwritePath?: string },
   ) => ipcRenderer.invoke('dialog:saveFile', filePath, content, eol, encoding, options),
   confirmUnsavedChanges: (tabTitle: string) => ipcRenderer.invoke('dialog:confirmUnsavedChanges', tabTitle) as Promise<'save' | 'dont-save' | 'cancel'>,
   readFile: (
@@ -262,6 +262,7 @@ export const electronAPI = {
   onTextOperation: (callback: (operation: string) => void) =>
     ipcRenderer.on('menu:textOperation', (_, operation: string) => callback(operation)),
   onFormat: (callback: () => void) => ipcRenderer.on('menu:format', () => callback()),
+  onToggleReadOnly: (callback: () => void) => ipcRenderer.on('menu:toggleReadOnly', () => callback()),
   onThemeChange: (callback: (theme: string) => void) => ipcRenderer.on('menu:themeChange', (_, theme) => callback(theme)),
   onPrintPreview: (callback: () => void) => ipcRenderer.on('menu:printPreview', () => callback()),
   onOpenSettings: (callback: () => void) => ipcRenderer.on('menu:openSettings', () => callback()),
@@ -363,6 +364,7 @@ export const electronAPI = {
     ipcRenderer.removeAllListeners('window:closeRequested');
     ipcRenderer.removeAllListeners('menu:textOperation');
     ipcRenderer.removeAllListeners('menu:format');
+    ipcRenderer.removeAllListeners('menu:toggleReadOnly');
     ipcRenderer.removeAllListeners('menu:themeChange');
     ipcRenderer.removeAllListeners('menu:printPreview');
     ipcRenderer.removeAllListeners('menu:openSettings');

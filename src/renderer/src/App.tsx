@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import Editor, * as MonacoReact from '@monaco-editor/react';
-import { SquareTerminal, X } from 'lucide-react';
+import { Lock, SquareTerminal, X } from 'lucide-react';
 import { useTheme } from './theme/ThemeContext';
 import { useSessionPersistence, loadSession, SessionTab } from './useSessionPersistence';
 import LanguageSelector from './LanguageSelector';
@@ -24,6 +24,7 @@ import {
 } from '../../shared/encodings';
 import { inferLanguageFromFilename } from './languages';
 import { buildDuplicateTab, canDuplicateTab } from './duplicateTab';
+import { canMutateTab, canToggleReadOnly, isTabReadOnly, toggleReadOnlyFlag } from './readOnly';
 import { isCsvTab } from './csv';
 import { isHtmlTab, isMarkdownTab, isPreviewableTab } from './markdown';
 import {
@@ -115,6 +116,8 @@ interface Tab {
   reloadToken?: number;
   /** True when opened via a single-click in the File Explorer (italic title; replaced by the next single-clicked file until pinned). */
   isPreview?: boolean;
+  /** Per-tab read-only lock. Blocks mutations and overwriting the original file while keeping search/selection/copy enabled. */
+  readOnly?: boolean;
   /** When set, the tab is a read-only Git diff of this target (opened from Source Control), not a document. */
   gitDiff?: GitTarget;
   /** Per-document cursor and scroll reading position. */
@@ -302,7 +305,11 @@ const App: React.FC = () => {
     const encoding = tab.encoding && tab.encoding !== DEFAULT_ENCODING ? tab.encoding : undefined;
     if (filePathOverride === null) {
       const saveOptions = tab.filePath
-        ? { defaultPath: tab.filePath, suggestedName: tab.title }
+        ? {
+            defaultPath: tab.filePath,
+            suggestedName: tab.title,
+            ...(isTabReadOnly(tab) ? { disallowOverwritePath: tab.filePath } : {}),
+          }
         : { suggestedName: tab.title };
       return w.electronAPI.saveFileDialog(null, tab.content, eol, encoding, saveOptions);
     }
@@ -995,7 +1002,7 @@ const App: React.FC = () => {
         const active = activeTabIdRef.current;
         if (!active) return;
         const currentTab = tabsRef.current.find((t: Tab) => t.id === active);
-        if (!currentTab || currentTab.gitDiff || isRasterImagePath(currentTab.filePath ?? currentTab.title)) return;
+        if (!currentTab || !canMutateTab(currentTab) || isRasterImagePath(currentTab.filePath ?? currentTab.title)) return;
 
         try {
           const savedPath = await invokeSaveFileDialog(w, currentTab, currentTab.filePath);
@@ -1034,7 +1041,7 @@ const App: React.FC = () => {
       });
 
       w.electronAPI.onSaveAllFiles?.(async () => {
-        const dirtyTabs = tabsRef.current.filter((t: Tab) => t.isDirty);
+        const dirtyTabs = tabsRef.current.filter((t: Tab) => t.isDirty && canMutateTab(t));
         for (const tab of dirtyTabs) {
           try {
             // eslint-disable-next-line no-await-in-loop
@@ -1166,9 +1173,14 @@ const App: React.FC = () => {
       });
 
       w.electronAPI.onReplace(() => {
-        if (editorRef.current) {
-          editorRef.current.getAction('editor.action.startFindReplaceAction').run();
+        if (!editorRef.current) return;
+        const active = activeTabIdRef.current;
+        const currentTab = active ? tabsRef.current.find((t: Tab) => t.id === active) : undefined;
+        if (isTabReadOnly(currentTab)) {
+          editorRef.current.getAction('actions.find')?.run();
+          return;
         }
+        editorRef.current.getAction('editor.action.startFindReplaceAction').run();
       });
 
       w.electronAPI.onFindInTabs?.(() => {
@@ -1249,7 +1261,7 @@ const App: React.FC = () => {
         const activeId = activeTabIdRef.current;
         if (!activeId) return;
         const currentTab = tabsRef.current.find((t: Tab) => t.id === activeId);
-        if (!currentTab) return;
+        if (!canMutateTab(currentTab) || !currentTab) return;
 
         const selection = editorRef.current?.getSelection?.();
         const nextContent = applyTextOperation(
@@ -1275,9 +1287,17 @@ const App: React.FC = () => {
       });
 
       w.electronAPI.onFormat(() => {
+        const active = activeTabIdRef.current;
+        const currentTab = active ? tabsRef.current.find((t: Tab) => t.id === active) : undefined;
+        if (!canMutateTab(currentTab)) return;
         if (editorRef.current) {
           editorRef.current.getAction('editor.action.formatDocument').run();
         }
+      });
+
+      w.electronAPI.onToggleReadOnly?.(() => {
+        const active = activeTabIdRef.current;
+        if (active) toggleTabReadOnly(active);
       });
 
       w.electronAPI.onPrintPreview(() => {
@@ -1474,11 +1494,16 @@ const App: React.FC = () => {
   }, []); // Run ONCE
 
 
+  const toggleTabReadOnly = (tabId: string) => {
+    setTabContextMenu(null);
+    setTabs(prev => prev.map(t => (t.id === tabId ? toggleReadOnlyFlag(t) : t)));
+  };
+
   const handleEditorChange = (value: string | undefined) => {
     if(!activeTabId || typeof value === 'undefined') return;
     
     setTabs(prev => prev.map(t => {
-      if (t.id !== activeTabId) return t;
+      if (t.id !== activeTabId || !canMutateTab(t)) return t;
       const isDirty = t.savedContent === undefined ? true : value !== t.savedContent;
       return { ...t, content: value, isDirty, isPreview: false };
     }));
@@ -1509,7 +1534,7 @@ const App: React.FC = () => {
     if (choice === 'save') {
       if (!w.electronAPI?.saveFileDialog) return { proceed: false };
       try {
-        const savedPath = await invokeSaveFileDialog(w, tab, tab.filePath);
+        const savedPath = await invokeSaveFileDialog(w, tab, isTabReadOnly(tab) ? null : tab.filePath);
         if (!savedPath) return { proceed: false }; // Save dialog cancelled – abort close
         const fileName = savedPath.split(/[\\/]/).pop() || savedPath;
         const savedContent = contentAsSaved(tab);
@@ -2011,7 +2036,7 @@ const App: React.FC = () => {
 
   const handleEolChange = (eol: EolKind) => {
     if (!activeTabId) return;
-    setTabs(prev => prev.map(t => t.id === activeTabId ? { ...t, eol, isDirty: true } : t));
+    setTabs(prev => prev.map(t => (t.id === activeTabId && canMutateTab(t) ? { ...t, eol, isDirty: true } : t)));
   };
 
   /**
@@ -2023,7 +2048,7 @@ const App: React.FC = () => {
   const handleSaveWithEncoding = async (encoding: EncodingKind) => {
     const w = window as any;
     const tab = tabsRef.current.find(t => t.id === activeTabIdRef.current);
-    if (!tab || !w.electronAPI?.saveFileDialog) return;
+    if (!tab || !canMutateTab(tab) || !w.electronAPI?.saveFileDialog) return;
     const candidate: Tab = { ...tab, encoding };
     try {
       const savedPath = await invokeSaveFileDialog(w, candidate, tab.filePath);
@@ -2112,7 +2137,7 @@ const App: React.FC = () => {
   const updateTabContent = (tabId: string, value: string) => {
     setTabs(prev =>
       prev.map(t => {
-        if (t.id !== tabId || t.content === value) return t;
+        if (t.id !== tabId || t.content === value || !canMutateTab(t)) return t;
         const isDirty = t.savedContent === undefined ? true : value !== t.savedContent;
         return { ...t, content: value, isDirty, isPreview: false };
       }),
@@ -2397,6 +2422,8 @@ const App: React.FC = () => {
     diffEditorDisposableRef.current = modifiedEditor.onDidChangeModelContent(() => {
       const targetId = diffModifiedTabIdRef.current;
       if (!targetId) return;
+      const targetTab = tabsRef.current.find(t => t.id === targetId);
+      if (!canMutateTab(targetTab)) return;
       updateTabContent(targetId, modifiedEditor.getValue());
     });
   };
@@ -2528,7 +2555,7 @@ const App: React.FC = () => {
     setTabs(prev =>
       prev.map(t => {
         const update = updatedByTabId[t.id];
-        if (!update) return t;
+        if (!update || !canMutateTab(t)) return t;
         const isDirty = t.savedContent === undefined ? true : update.content !== t.savedContent;
         return { ...t, content: update.content, isDirty };
       }),
@@ -2703,6 +2730,16 @@ const App: React.FC = () => {
                 color: tab.isDirty ? dirtyColor : surfaceFgFor(tab.themeOverride)
               }}
             >
+              {tab.readOnly && (
+                <span
+                  data-testid={`tab-readonly-indicator-${tab.id}`}
+                  title="Read-only"
+                  aria-label="Read-only"
+                  style={{ display: 'inline-flex', alignItems: 'center', marginRight: 5, opacity: 0.85, flexShrink: 0 }}
+                >
+                  <Lock size={12} aria-hidden="true" />
+                </span>
+              )}
               <span
                 data-testid={`tab-title-${tab.id}`}
                 style={{
@@ -2890,6 +2927,16 @@ const App: React.FC = () => {
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', minWidth: 0, overflow: 'hidden' }}>
+            {activeTab.readOnly && (
+              <span
+                data-testid={`tab-readonly-indicator-${activeTab.id}`}
+                title="Read-only"
+                aria-label="Read-only"
+                style={{ display: 'inline-flex', alignItems: 'center', marginRight: 6, opacity: 0.85, flexShrink: 0 }}
+              >
+                <Lock size={12} aria-hidden="true" />
+              </span>
+            )}
             <span>{activeTab.title}{activeTab.isDirty && ' *'}</span>
             {activeTab.filePath && (
               <span
@@ -3120,7 +3167,7 @@ const App: React.FC = () => {
                     value={activeTab.content}
                     onChange={handleEditorChange}
                     onMount={handlePrimaryEditorMount}
-                    options={toMonacoEditorOptions(editorPrefs, 'split')}
+                    options={toMonacoEditorOptions(editorPrefs, 'split', { readOnly: isTabReadOnly(activeTab) })}
                   />
                 )}
               </div>
@@ -3170,7 +3217,7 @@ const App: React.FC = () => {
                     value={secondaryTab.content}
                     onChange={handleSecondaryEditorChange}
                     onMount={handleSecondaryEditorMount}
-                    options={toMonacoEditorOptions(editorPrefs, 'split')}
+                    options={toMonacoEditorOptions(editorPrefs, 'split', { readOnly: isTabReadOnly(secondaryTab) })}
                   />
                 )}
               </div>
@@ -3189,7 +3236,7 @@ const App: React.FC = () => {
                   originalLanguage={effectiveLanguage}
                   modifiedLanguage={secondaryEffectiveLanguage}
                   onMount={handleDiffEditorMount}
-                  options={toMonacoEditorOptions(editorPrefs, 'diff')}
+                  options={toMonacoEditorOptions(editorPrefs, 'diff', { readOnly: isTabReadOnly(secondaryTab) })}
                 />
               ) : null}
             </div>
@@ -3222,6 +3269,7 @@ const App: React.FC = () => {
               content={activeTab.content}
               filename={activeTab.filePath ?? activeTab.title}
               eol={activeTab.eol ?? 'LF'}
+              readOnly={isTabReadOnly(activeTab)}
               onChange={(nextContent) => updateTabContent(activeTab.id, nextContent)}
               onSwitchToTextView={() => setActiveTabCsvViewMode('text')}
               onCursorChange={(row, col) => setCursorPosition({ line: row, column: col })}
@@ -3309,7 +3357,7 @@ const App: React.FC = () => {
                   value={activeTab.content}
                   onChange={handleEditorChange}
                   onMount={handlePrimaryEditorMount}
-                  options={toMonacoEditorOptions(editorPrefs, 'single')}
+                  options={toMonacoEditorOptions(editorPrefs, 'single', { readOnly: isTabReadOnly(activeTab) })}
                 />
               </div>
             </div>
@@ -3456,6 +3504,32 @@ const App: React.FC = () => {
                   title={duplicatable ? undefined : 'Git diff and raster image tabs cannot be duplicated'}
                 >
                   Duplicate Tab
+                </div>
+              );
+            })()}
+            {(() => {
+              const target = tabs.find(t => t.id === tabContextMenu.tabId);
+              if (!canToggleReadOnly(target) || !target) return null;
+              return (
+                <div
+                  role="menuitem"
+                  data-testid="tab-context-readonly"
+                  onClick={() => toggleTabReadOnly(tabContextMenu.tabId)}
+                  onMouseEnter={e => { (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover; }}
+                  onMouseLeave={e => { (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent'; }}
+                  style={{
+                    padding: '7px 16px',
+                    cursor: 'pointer',
+                    fontSize: '13px',
+                    color: colors.foreground,
+                    backgroundColor: 'transparent',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                  }}
+                >
+                  <Lock size={13} aria-hidden="true" style={{ opacity: target.readOnly ? 1 : 0.6 }} />
+                  <span>{target.readOnly ? 'Unlock (Disable Read-only)' : 'Read-only'}</span>
                 </div>
               );
             })()}
@@ -4015,6 +4089,35 @@ const App: React.FC = () => {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center' }}>
+        {activeTab && canToggleReadOnly(activeTab) && (
+        <button
+          data-testid="status-readonly-toggle"
+          aria-label={activeTab.readOnly ? 'Unlock tab (disable read-only mode)' : 'Lock tab (enable read-only mode)'}
+          aria-pressed={Boolean(activeTab.readOnly)}
+          onClick={() => toggleTabReadOnly(activeTab.id)}
+          title={activeTab.readOnly ? 'Read-only mode active — click to unlock' : 'Editable — click to lock as read-only'}
+          style={{
+            height: '22px',
+            marginRight: '6px',
+            padding: '0 8px',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '4px',
+            cursor: 'pointer',
+            borderRadius: '4px',
+            border: `1px solid ${activeTab.readOnly ? colors.tabBorder : colors.tabHover}`,
+            backgroundColor: activeTab.readOnly ? colors.tabActiveBackground : colors.tabBackground,
+            color: colors.foreground,
+            opacity: activeTab.readOnly ? 1 : 0.65,
+            fontSize: '11px',
+            fontWeight: activeTab.readOnly ? 600 : 400,
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <Lock size={11} aria-hidden="true" />
+          <span>{activeTab.readOnly ? 'Read-only' : 'Editable'}</span>
+        </button>
+        )}
         {!isActiveTabImagePreview && (
         <button
           data-testid="whitespace-toggle"
@@ -4090,6 +4193,7 @@ const App: React.FC = () => {
           <EncodingSelector
             encoding={activeTab.encoding ?? DEFAULT_ENCODING}
             canReopen={!!activeTab.filePath}
+            readOnly={isTabReadOnly(activeTab)}
             onReopenWithEncoding={handleReopenWithEncoding}
             onSaveWithEncoding={handleSaveWithEncoding}
             colors={{
@@ -4104,6 +4208,7 @@ const App: React.FC = () => {
         {activeTab && !isActiveTabImagePreview && (
           <LineEndingSelector
             eol={activeTab.eol ?? 'LF'}
+            disabled={isTabReadOnly(activeTab)}
             onChange={handleEolChange}
             colors={{
               background: colors.background,

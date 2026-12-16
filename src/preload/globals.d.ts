@@ -45,7 +45,7 @@ declare global {
         content: string,
         eol?: 'LF' | 'CRLF',
         encoding?: EncodingKind,
-        options?: { defaultPath?: string; suggestedName?: string }
+        options?: { defaultPath?: string; suggestedName?: string; disallowOverwritePath?: string }
       ) => Promise<string | null>;
       confirmUnsavedChanges: (tabTitle: string) => Promise<'save' | 'dont-save' | 'cancel'>;
       confirmReloadExternalChange: (tabTitle: string) => Promise<'reload' | 'keep'>;
@@ -91,6 +91,7 @@ declare global {
           isDirty: boolean;
           eol?: 'LF' | 'CRLF';
           encoding?: EncodingKind;
+          readOnly?: boolean;
           viewState?: TabViewState;
         }>;
       }) => Promise<boolean>;
@@ -105,6 +106,7 @@ declare global {
           isDirty: boolean;
           eol?: 'LF' | 'CRLF';
           encoding?: EncodingKind;
+          readOnly?: boolean;
           viewState?: TabViewState;
         }>;
       }) => boolean;
@@ -118,6 +120,7 @@ declare global {
           isDirty: boolean;
           eol?: 'LF' | 'CRLF';
           encoding?: EncodingKind;
+          readOnly?: boolean;
           viewState?: TabViewState;
         }>;
       } | null>;
@@ -288,6 +291,8 @@ declare global {
       onWindowCloseRequested: (callback: () => void) => void;
       onTextOperation: (callback: (operation: string) => void) => void;
       onFormat: (callback: () => void) => void;
+      /** Edit → Toggle Read-only Mode menu item (`menu:toggleReadOnly`). */
+      onToggleReadOnly: (callback: () => void) => void;
       onThemeChange: (callback: (theme: string) => void) => void;
       onPrintPreview: (callback: () => void) => void;
       onOpenSettings: (callback: () => void) => void;
@@ -308,6 +313,7 @@ declare global {
         language?: string;
         eol?: 'LF' | 'CRLF';
         encoding?: EncodingKind;
+        readOnly?: boolean;
       }) => Promise<void>;
       getPopoutData: () => Promise<{
         id: string;
@@ -318,6 +324,7 @@ declare global {
         language?: string;
         eol?: 'LF' | 'CRLF';
         encoding?: EncodingKind;
+        readOnly?: boolean;
       } | null>;
       moveToMain: (tabData: {
         id: string;
@@ -328,6 +335,7 @@ declare global {
         language?: string;
         eol?: 'LF' | 'CRLF';
         encoding?: EncodingKind;
+        readOnly?: boolean;
       }) => Promise<void>;
       onMoveToMain: (callback: () => void) => void;
       onAddTab: (callback: (tabData: {
@@ -339,6 +347,7 @@ declare global {
         language?: string;
         eol?: 'LF' | 'CRLF';
         encoding?: EncodingKind;
+        readOnly?: boolean;
       }) => void) => void;
 
       openMarkdownPreview: (data: {

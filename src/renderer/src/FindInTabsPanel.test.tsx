@@ -263,6 +263,48 @@ describe('FindInTabsPanel & searchInTabs / replaceAllInTabs', () => {
       );
     });
 
+    it('searches read-only tabs but skips them during Replace All and reports skipped count', async () => {
+      const tabsWithLocked: SearchableTab[] = [
+        { id: 'tab-1', title: 'writable.txt', filePath: '/tmp/writable.txt', content: 'hello world' },
+        { id: 'tab-2', title: 'locked.txt', filePath: '/tmp/locked.txt', content: 'hello locked', readOnly: true },
+      ];
+
+      // Search still includes the read-only tab
+      const searchResult = searchInTabs(tabsWithLocked, 'hello');
+      expect(searchResult.matches).toHaveLength(2);
+
+      // Pure replaceAllInTabs skips the locked tab
+      const pureReplace = replaceAllInTabs(tabsWithLocked, 'hello', 'hi');
+      expect(Object.keys(pureReplace.updatedByTabId)).toEqual(['tab-1']);
+      expect(pureReplace.totalReplacements).toBe(1);
+      expect(pureReplace.skippedReadOnlyTabs).toBe(1);
+
+      const onReplaceAllInTabs = vi.fn();
+      render(
+        <ThemeProvider>
+          <FindInTabsPanel
+            isOpen={true}
+            tabs={tabsWithLocked}
+            onClose={vi.fn()}
+            onSelectMatch={vi.fn()}
+            onReplaceAllInTabs={onReplaceAllInTabs}
+          />
+        </ThemeProvider>,
+      );
+
+      fireEvent.change(screen.getByTestId('find-in-tabs-query'), { target: { value: 'hello' } });
+      fireEvent.change(screen.getByTestId('find-in-tabs-replace'), { target: { value: 'hi' } });
+
+      const replaceAll = screen.getByTestId('find-in-tabs-replace-all-btn') as HTMLButtonElement;
+      await waitFor(() => expect(replaceAll.disabled).toBe(false));
+      fireEvent.click(replaceAll);
+
+      expect(onReplaceAllInTabs).toHaveBeenCalledWith({
+        'tab-1': { content: 'hi world', replacements: 1 },
+      });
+      expect(screen.getByTestId('find-in-tabs-status').textContent).toContain('skipped 1 read-only tab');
+    });
+
     describe('performance (CR-19)', () => {
       afterEach(() => {
         vi.useRealTimers();

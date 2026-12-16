@@ -144,6 +144,7 @@ import {
   pickOpenPaths,
   parseSaveDialogOptions,
   pickSavePath,
+  normalizeRecentFolderKey,
   addRecentFile,
   clearRecentFiles,
   removeRecentFile,
@@ -1377,6 +1378,12 @@ ipcMain.handle(
         dialog.showSaveDialog(win, { defaultPath }),
       );
       if (!targetPath) return null;
+      if (
+        options.disallowOverwritePath &&
+        normalizeRecentFolderKey(targetPath) === normalizeRecentFolderKey(options.disallowOverwritePath)
+      ) {
+        return null;
+      }
     }
 
     const normalized = applyEol(content, eol ?? 'LF');
@@ -1466,6 +1473,7 @@ interface PopoutTabData {
   language?: string;
   eol?: EolKind;
   encoding?: EncodingKind;
+  readOnly?: boolean;
 }
 
 // Holds tab data for each popout window until the renderer fetches it via
@@ -1573,6 +1581,8 @@ function buildPopoutMenu(win: Electron.BrowserWindow): Electron.Menu {
         },
         { type: 'separator' as const },
         { label: 'Format Document', accelerator: 'Shift+Alt+F',   click: () => send('menu:format') },
+        { type: 'separator' as const },
+        { label: 'Toggle Read-only Mode',                         click: () => send('menu:toggleReadOnly') },
       ],
     },
     {
@@ -2339,6 +2349,8 @@ function rebuildAppMenu(): void {
         },
         { type: 'separator' },
         { label: 'Format Document', accelerator: 'Shift+Alt+F', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:format') },
+        { type: 'separator' },
+        { label: 'Toggle Read-only Mode', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:toggleReadOnly') },
       ]
     },
     {

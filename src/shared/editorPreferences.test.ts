@@ -340,5 +340,39 @@ describe('editorPreferences', () => {
         lineNumbersMinChars: 5,
       });
     });
+
+    it('applies readOnly overrides for single, split, and diff views while keeping selection/copy enabled', () => {
+      const singleLocked = toMonacoEditorOptions(DEFAULT_EDITOR_PREFERENCES, 'single', { readOnly: true });
+      expect(singleLocked).toMatchObject({
+        readOnly: true,
+        domReadOnly: false,
+        readOnlyMessage: { value: 'Cannot edit in read-only mode' },
+      });
+
+      const singleUnlocked = toMonacoEditorOptions(DEFAULT_EDITOR_PREFERENCES, 'single', { readOnly: false });
+      expect(singleUnlocked).toMatchObject({
+        readOnly: false,
+        domReadOnly: false,
+      });
+
+      const splitLocked = toMonacoEditorOptions(DEFAULT_EDITOR_PREFERENCES, 'split', { readOnly: true });
+      expect(splitLocked).toMatchObject({
+        readOnly: true,
+        domReadOnly: false,
+      });
+
+      const diffLocked = toMonacoEditorOptions(DEFAULT_EDITOR_PREFERENCES, 'diff', { readOnly: true });
+      expect(diffLocked).toMatchObject({
+        readOnly: true,
+        domReadOnly: false,
+        originalEditable: false,
+      });
+
+      const diffUnlocked = toMonacoEditorOptions(DEFAULT_EDITOR_PREFERENCES, 'diff', { readOnly: false });
+      expect(diffUnlocked).toMatchObject({
+        readOnly: false,
+        originalEditable: false,
+      });
+    });
   });
 });

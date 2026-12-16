@@ -228,6 +228,7 @@ describe('Editor Core Tests', () => {
       onAlwaysOnTopChanged: vi.fn(),
       onTextOperation: vi.fn(),
       onFormat: vi.fn(),
+      onToggleReadOnly: vi.fn(),
       onThemeChange: vi.fn(),
       onPrintPreview: vi.fn(),
       onOpenSettings: vi.fn(),
@@ -4199,6 +4200,214 @@ describe('Editor Core Tests', () => {
 
       await waitFor(() => {
         expect(screen.getByText(/icon \(copy\)\.svg/)).toBeTruthy();
+      });
+    });
+  });
+
+  describe('Read-only mode (UX-10)', () => {
+    it('toggles read-only per tab via status bar, context menu, and Edit menu with visible indicators', async () => {
+      let toggleReadOnlyCb: (() => void) | undefined;
+      (window as any).electronAPI.onToggleReadOnly = vi.fn((cb: () => void) => {
+        toggleReadOnlyCb = cb;
+      });
+      (window as any).electronAPI.loadSession = vi.fn().mockResolvedValue({
+        activeTabId: 'tab-a',
+        tabs: [
+          { id: 'tab-a', title: 'alpha.txt', filePath: '/work/alpha.txt', content: 'alpha', isDirty: false },
+          { id: 'tab-b', title: 'beta.txt', filePath: '/work/beta.txt', content: 'beta', isDirty: false },
+        ],
+      });
+      (window as any).electronAPI.readFile = vi.fn().mockImplementation((fp: string) =>
+        Promise.resolve({ filePath: fp, content: fp.includes('alpha') ? 'alpha' : 'beta', eol: 'LF', encoding: 'utf-8' }),
+      );
+
+      render(
+        <ThemeProvider>
+          <App />
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => expect(screen.getByTestId('tab-title-tab-a')).toBeTruthy());
+
+      const statusToggle = screen.getByTestId('status-readonly-toggle');
+      expect(statusToggle.getAttribute('aria-pressed')).toBe('false');
+      expect(screen.queryByTestId('tab-readonly-indicator-tab-a')).toBeNull();
+
+      // Lock tab-a via status bar
+      fireEvent.click(statusToggle);
+      expect(statusToggle.getAttribute('aria-pressed')).toBe('true');
+      expect(statusToggle.textContent).toContain('Read-only');
+      expect(screen.getByTestId('tab-readonly-indicator-tab-a')).toBeTruthy();
+      expect(screen.queryByTestId('tab-readonly-indicator-tab-b')).toBeNull();
+      expect(capturedEditorPropsList[capturedEditorPropsList.length - 1]?.options).toMatchObject({
+        readOnly: true,
+        domReadOnly: false,
+      });
+
+      // Switch to tab-b: must remain unlocked (per-tab state)
+      fireEvent.click(screen.getByTestId('tab-title-tab-b'));
+      expect(screen.getByTestId('status-readonly-toggle').getAttribute('aria-pressed')).toBe('false');
+      expect(capturedEditorPropsList[capturedEditorPropsList.length - 1]?.options).toMatchObject({
+        readOnly: false,
+      });
+
+      // Lock tab-b via tab context menu
+      fireEvent.contextMenu(screen.getByTestId('tab-title-tab-b').closest('div')!);
+      fireEvent.click(screen.getByTestId('tab-context-readonly'));
+      expect(screen.getByTestId('tab-readonly-indicator-tab-b')).toBeTruthy();
+
+      // Unlock tab-b via Edit menu IPC
+      act(() => {
+        toggleReadOnlyCb?.();
+      });
+      expect(screen.queryByTestId('tab-readonly-indicator-tab-b')).toBeNull();
+    });
+
+    it('blocks edits, formatting, text operations, replace, EOL, and overwriting original while locked, and preserves pending edits on unlock', async () => {
+      let saveCb: (() => Promise<void>) | undefined;
+      let saveAsCb: (() => Promise<void>) | undefined;
+      let saveAllCb: (() => Promise<void>) | undefined;
+      let formatCb: (() => void) | undefined;
+      let textOpCb: ((op: string) => void) | undefined;
+      let findCb: (() => void) | undefined;
+      let replaceCb: (() => void) | undefined;
+
+      const actionRuns: Record<string, ReturnType<typeof vi.fn>> = {
+        'actions.find': vi.fn(),
+        'editor.action.startFindReplaceAction': vi.fn(),
+        'editor.action.formatDocument': vi.fn(),
+      };
+      const origGetAction = mockEditorInstance.getAction;
+      (mockEditorInstance as any).getAction = vi.fn((id: string) => ({
+        run: actionRuns[id] ?? vi.fn(),
+      }));
+      try {
+
+      (window as any).electronAPI.onSaveFile = vi.fn((cb: () => Promise<void>) => { saveCb = cb; });
+      (window as any).electronAPI.onSaveAsFile = vi.fn((cb: () => Promise<void>) => { saveAsCb = cb; });
+      (window as any).electronAPI.onSaveAllFiles = vi.fn((cb: () => Promise<void>) => { saveAllCb = cb; });
+      (window as any).electronAPI.onFormat = vi.fn((cb: () => void) => { formatCb = cb; });
+      (window as any).electronAPI.onTextOperation = vi.fn((cb: (op: string) => void) => { textOpCb = cb; });
+      (window as any).electronAPI.onFind = vi.fn((cb: () => void) => { findCb = cb; return () => {}; });
+      (window as any).electronAPI.onReplace = vi.fn((cb: () => void) => { replaceCb = cb; });
+      (window as any).electronAPI.saveFileDialog = vi.fn().mockResolvedValue('/work/copy.txt');
+      (window as any).electronAPI.loadSession = vi.fn().mockResolvedValue({
+        activeTabId: 'tab-1',
+        tabs: [
+          { id: 'tab-1', title: 'doc.txt', filePath: '/work/doc.txt', content: 'original', isDirty: false, eol: 'LF' },
+        ],
+      });
+      (window as any).electronAPI.readFile = vi.fn().mockResolvedValue({
+        filePath: '/work/doc.txt',
+        content: 'original',
+        eol: 'LF',
+        encoding: 'utf-8',
+      });
+
+      render(
+        <ThemeProvider>
+          <App />
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => expect(screen.getByTestId('tab-title-tab-1')).toBeTruthy());
+
+      // Make a pending edit while unlocked
+      act(() => {
+        capturedEditorOnChange?.('pending edit');
+      });
+      expect(screen.getByTestId('tab-title-tab-1').textContent).toContain('*');
+      expect(capturedEditorPropsList[capturedEditorPropsList.length - 1]?.value).toBe('pending edit');
+
+      // Lock the tab
+      fireEvent.click(screen.getByTestId('status-readonly-toggle'));
+      expect(screen.getByTestId('tab-readonly-indicator-tab-1')).toBeTruthy();
+
+      // Search still works; Replace falls back to Find
+      act(() => { findCb?.(); });
+      expect(actionRuns['actions.find']).toHaveBeenCalledTimes(1);
+      act(() => { replaceCb?.(); });
+      expect(actionRuns['actions.find']).toHaveBeenCalledTimes(2);
+      expect(actionRuns['editor.action.startFindReplaceAction']).not.toHaveBeenCalled();
+
+      // Typing/paste (onChange), formatting, and text operations are blocked
+      act(() => {
+        capturedEditorOnChange?.('blocked mutation');
+        formatCb?.();
+        textOpCb?.('uppercase');
+      });
+      expect(capturedEditorPropsList[capturedEditorPropsList.length - 1]?.value).toBe('pending edit');
+      expect(actionRuns['editor.action.formatDocument']).not.toHaveBeenCalled();
+
+      // EOL selector is disabled while locked
+      expect((screen.getByTestId('line-ending-selector-button') as HTMLButtonElement).disabled).toBe(true);
+
+      // Save and Save All must not overwrite the original file
+      await act(async () => {
+        await saveCb?.();
+        await saveAllCb?.();
+      });
+      expect((window as any).electronAPI.saveFileDialog).not.toHaveBeenCalled();
+
+      // Save As passes disallowOverwritePath so the original cannot be overwritten
+      await act(async () => {
+        await saveAsCb?.();
+      });
+      expect((window as any).electronAPI.saveFileDialog).toHaveBeenCalledWith(
+        null,
+        'pending edit',
+        'LF',
+        undefined,
+        expect.objectContaining({
+          defaultPath: '/work/doc.txt',
+          disallowOverwritePath: '/work/doc.txt',
+        }),
+      );
+
+      // Re-create a dirty locked state and verify unlocking preserves pending edits
+      fireEvent.click(screen.getByTestId('status-readonly-toggle')); // unlock
+      act(() => {
+        capturedEditorOnChange?.('kept after unlock');
+      });
+      expect(screen.getByTestId('tab-title-tab-1').textContent).toContain('*');
+
+      fireEvent.click(screen.getByTestId('status-readonly-toggle')); // lock
+      fireEvent.click(screen.getByTestId('status-readonly-toggle')); // unlock again
+      expect(capturedEditorPropsList[capturedEditorPropsList.length - 1]?.value).toBe('kept after unlock');
+      expect(screen.getByTestId('tab-title-tab-1').textContent).toContain('*');
+      } finally {
+        mockEditorInstance.getAction = origGetAction;
+      }
+    });
+
+    it('passes readOnly to DiffEditor when the modified tab is locked', async () => {
+      (window as any).electronAPI.loadSession = vi.fn().mockResolvedValue({
+        activeTabId: 'tab-orig',
+        tabs: [
+          { id: 'tab-orig', title: 'orig.txt', filePath: '/work/orig.txt', content: 'left', isDirty: false },
+          { id: 'tab-mod', title: 'mod.txt', filePath: '/work/mod.txt', content: 'right', isDirty: false, readOnly: true },
+        ],
+      });
+      (window as any).electronAPI.readFile = vi.fn().mockImplementation((fp: string) =>
+        Promise.resolve({ filePath: fp, content: fp.includes('orig') ? 'left' : 'right', eol: 'LF', encoding: 'utf-8' }),
+      );
+
+      render(
+        <ThemeProvider>
+          <App />
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => expect(screen.getByTestId('tab-title-tab-mod')).toBeTruthy());
+
+      // Open diff comparing tab-orig with locked tab-mod
+      fireEvent.contextMenu(screen.getByTestId('tab-title-tab-mod').closest('div')!);
+      fireEvent.click(screen.getByTestId('tab-context-compare-active'));
+
+      await waitFor(() => expect(capturedDiffProps).toBeDefined());
+      expect(capturedDiffProps.options).toMatchObject({
+        readOnly: true,
+        originalEditable: false,
       });
     });
   });

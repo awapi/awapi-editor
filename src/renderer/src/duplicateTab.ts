@@ -14,6 +14,7 @@ export interface DuplicatableTabSource {
   themeOverride?: 'light' | 'dark';
   csvViewMode?: 'grid' | 'text';
   imageViewMode?: 'preview' | 'code';
+  readOnly?: boolean;
   gitDiff?: unknown;
 }
 
@@ -30,6 +31,7 @@ export interface DuplicatedTabData {
   themeOverride?: 'light' | 'dark';
   csvViewMode?: 'grid' | 'text';
   imageViewMode?: 'preview' | 'code';
+  readOnly: false;
   isPreview: false;
 }
 
@@ -112,6 +114,7 @@ export function buildDuplicateTab(
     ...(source.themeOverride !== undefined ? { themeOverride: source.themeOverride } : {}),
     ...(source.csvViewMode !== undefined ? { csvViewMode: source.csvViewMode } : {}),
     ...(source.imageViewMode !== undefined ? { imageViewMode: source.imageViewMode } : {}),
+    readOnly: false,
     isPreview: false,
   };
 }

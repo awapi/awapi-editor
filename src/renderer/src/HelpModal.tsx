@@ -72,6 +72,11 @@ export const HELP_TOPICS: HelpTopic[] = [
         description:
           'CSV and TSV files open in an interactive grid view by default, with a one-click toggle to switch between Grid View and Raw Text.',
       },
+      {
+        heading: 'Read-only Mode',
+        description:
+          'Lock any tab from its right-click menu, Edit → Toggle Read-only Mode, or the status bar indicator. Searching, selecting, and copying stay enabled while edits, formatting, replace-all, and overwriting the original file are blocked; unlocking preserves any pending edits.',
+      },
     ],
   },
   {

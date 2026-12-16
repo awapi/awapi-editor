@@ -89,8 +89,27 @@ describe('duplicateTab helpers', () => {
         themeOverride: 'dark',
         csvViewMode: 'text',
         imageViewMode: 'code',
+        readOnly: false,
         isPreview: false,
       });
+    });
+
+    it('creates an unlocked copy when duplicating a read-only tab', () => {
+      const copy = buildDuplicateTab(
+        {
+          id: 'tab-locked',
+          title: 'locked.txt',
+          filePath: '/work/locked.txt',
+          content: 'frozen text',
+          readOnly: true,
+        },
+        ['locked.txt'],
+        'tab-copy',
+      );
+
+      expect(copy.readOnly).toBe(false);
+      expect(copy.filePath).toBeNull();
+      expect(copy.content).toBe('frozen text');
     });
 
     it('preserves explicit language overrides and defaults eol/encoding when absent', () => {

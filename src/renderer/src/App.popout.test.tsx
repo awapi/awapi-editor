@@ -226,6 +226,25 @@ describe('popout test harness', () => {
     await waitFor(() => expect((window as any).electronAPI.getPopoutData).toHaveBeenCalled());
     expect(screen.queryByTestId('add-tab-button')).toBeNull();
   });
+
+  it('preserves readOnly state and shows lock indicator in pop-out windows', async () => {
+    (window as any).electronAPI = createElectronApiMock({
+      getPopoutData: vi.fn().mockResolvedValue({
+        id: 'pop-locked',
+        title: 'locked.txt',
+        filePath: '/tmp/locked.txt',
+        content: 'immutable',
+        savedContent: 'immutable',
+        isDirty: false,
+        eol: 'LF',
+        readOnly: true,
+      }),
+      getAlwaysOnTop: vi.fn().mockResolvedValue(false),
+    });
+    render(<ThemeProvider><App /></ThemeProvider>);
+    await waitFor(() => expect(screen.getByTestId('tab-readonly-indicator-pop-locked')).toBeDefined());
+    expect(capturedEditorOptions).toMatchObject({ readOnly: true, domReadOnly: false });
+  });
 });
 
 describe('Pop-out sidebar panels (View → Panels)', () => {

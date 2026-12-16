@@ -403,6 +403,11 @@ export function hasCustomIndentation(prefs: Readonly<EditorPreferences>): boolea
   return !prefs.detectIndentation;
 }
 
+export interface MonacoEditorViewOverrides {
+  /** When true, locks the editor against typing/paste/formatting while keeping selection, copy, and search enabled. */
+  readOnly?: boolean;
+}
+
 /**
  * Builds the Monaco `options` object for a given editor view context so normal,
  * pop-out, split, and diff editors share one consistent source of truth while
@@ -412,8 +417,23 @@ export function hasCustomIndentation(prefs: Readonly<EditorPreferences>): boolea
 export function toMonacoEditorOptions(
   prefs: Readonly<EditorPreferences>,
   context: EditorViewContext,
+  overrides?: MonacoEditorViewOverrides,
 ): Record<string, unknown> {
   const showControlChars = prefs.renderWhitespace !== 'none';
+  const readOnly = overrides?.readOnly;
+  const readOnlyOptions: Record<string, unknown> =
+    readOnly === undefined
+      ? {}
+      : readOnly
+        ? {
+            readOnly: true,
+            domReadOnly: false,
+            readOnlyMessage: { value: 'Cannot edit in read-only mode' },
+          }
+        : {
+            readOnly: false,
+            domReadOnly: false,
+          };
   const shared: Record<string, unknown> = {
     fontSize: prefs.fontSize,
     // Keep `fontFamily` as an own property with value `undefined` when cleared so
@@ -432,7 +452,13 @@ export function toMonacoEditorOptions(
     return {
       ...shared,
       renderSideBySide: true,
-      readOnly: false,
+      readOnly: readOnly === true,
+      ...(readOnly === true
+        ? {
+            domReadOnly: false,
+            readOnlyMessage: { value: 'Cannot edit in read-only mode' },
+          }
+        : {}),
       originalEditable: false,
       minimap: { enabled: false },
     };
@@ -441,6 +467,7 @@ export function toMonacoEditorOptions(
   if (context === 'split') {
     return {
       ...shared,
+      ...readOnlyOptions,
       renderControlCharacters: showControlChars,
       minimap: { enabled: prefs.minimap === true },
       formatOnType: true,
@@ -452,6 +479,7 @@ export function toMonacoEditorOptions(
 
   return {
     ...shared,
+    ...readOnlyOptions,
     renderControlCharacters: showControlChars,
     minimap: { enabled: prefs.minimap !== false },
     formatOnType: true,

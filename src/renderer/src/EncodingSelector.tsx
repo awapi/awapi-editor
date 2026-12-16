@@ -9,6 +9,8 @@ export interface EncodingSelectorProps {
   encoding: EncodingKind;
   /** Whether the tab is backed by a file on disk (required for "Reopen with Encoding"). */
   canReopen: boolean;
+  /** When true, disables "Save with Encoding" so a locked tab cannot overwrite its original file. */
+  readOnly?: boolean;
   /** Re-read the file from disk, decoding it with the chosen encoding. */
   onReopenWithEncoding: (encoding: EncodingKind) => void;
   /** Save the tab using the chosen encoding. */
@@ -40,6 +42,7 @@ const ACTION_LABEL: Record<EncodingAction, string> = {
 const EncodingSelector: React.FC<EncodingSelectorProps> = ({
   encoding,
   canReopen,
+  readOnly = false,
   onReopenWithEncoding,
   onSaveWithEncoding,
   colors,
@@ -132,7 +135,13 @@ const EncodingSelector: React.FC<EncodingSelectorProps> = ({
           {action === null ? (
             <>
               {(['reopen', 'save'] as const).map(kind => {
-                const disabled = kind === 'reopen' && !canReopen;
+                const disabled = (kind === 'reopen' && !canReopen) || (kind === 'save' && readOnly);
+                const disabledTitle =
+                  kind === 'reopen' && !canReopen
+                    ? 'Save the file first to reopen it with a different encoding'
+                    : kind === 'save' && readOnly
+                      ? 'Save with Encoding is disabled in read-only mode'
+                      : undefined;
                 return (
                   <div
                     key={kind}
@@ -140,7 +149,7 @@ const EncodingSelector: React.FC<EncodingSelectorProps> = ({
                     aria-selected={false}
                     aria-disabled={disabled || undefined}
                     data-testid={`encoding-action-${kind}`}
-                    title={disabled ? 'Save the file first to reopen it with a different encoding' : undefined}
+                    title={disabledTitle}
                     onClick={() => {
                       if (!disabled) setAction(kind);
                     }}

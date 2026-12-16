@@ -181,6 +181,8 @@ export interface SaveDialogOptions {
   defaultPath?: string;
   /** Suggested file name (e.g. tab title) when saving an untitled document. */
   suggestedName?: string;
+  /** When set (e.g. Save As from a read-only tab), refuse to overwrite this path. */
+  disallowOverwritePath?: string;
 }
 
 export function parseSaveDialogOptions(raw: unknown): SaveDialogOptions {
@@ -192,6 +194,9 @@ export function parseSaveDialogOptions(raw: unknown): SaveDialogOptions {
   }
   if (typeof obj.suggestedName === 'string' && obj.suggestedName.trim()) {
     options.suggestedName = obj.suggestedName;
+  }
+  if (typeof obj.disallowOverwritePath === 'string' && obj.disallowOverwritePath.trim()) {
+    options.disallowOverwritePath = obj.disallowOverwritePath;
   }
   return options;
 }
@@ -430,6 +435,7 @@ export function migrateOldSessionFormat(): void {
           eol: tab.eol,
           encoding: tab.encoding as EncodingKind | undefined,
           themeOverride: tab.themeOverride,
+          ...(tab.readOnly === true ? { readOnly: true } : {}),
           ...(viewState ? { viewState } : {}),
         };
       }),
@@ -492,6 +498,7 @@ export function saveSession(sessionData: any): boolean {
           eol: tab.eol,
           encoding: tab.encoding as EncodingKind | undefined,
           themeOverride: tab.themeOverride,
+          ...(tab.readOnly === true ? { readOnly: true } : {}),
           ...(viewState ? { viewState } : {}),
         };
       }),
@@ -538,6 +545,7 @@ export function loadSession(): any {
         eol: tab.eol,
         encoding: tab.encoding,
         themeOverride: tab.themeOverride,
+        ...(tab.readOnly === true ? { readOnly: true } : {}),
         ...(viewState ? { viewState } : {}),
       };
     });

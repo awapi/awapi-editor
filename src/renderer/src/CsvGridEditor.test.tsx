@@ -264,4 +264,45 @@ describe('CsvGridEditor', () => {
     expect(screen.queryByTestId('csv-cell-1-0')).toBeNull();
     expect((screen.getByTestId('csv-cell-400-1') as HTMLInputElement).value).toBe('User400');
   });
+
+  it('blocks grid mutations in read-only mode while allowing cell selection, filtering, and visual sort', () => {
+    const onChange = vi.fn();
+    render(
+      <CsvGridEditor
+        content={sampleCsv}
+        filename="scores.csv"
+        readOnly={true}
+        onChange={onChange}
+        colors={defaultDark}
+        themeMode="dark"
+      />,
+    );
+
+    const headerInput = screen.getByTestId('csv-header-input-0') as HTMLInputElement;
+    const cellInput = screen.getByTestId('csv-cell-1-0') as HTMLInputElement;
+    expect(headerInput.readOnly).toBe(true);
+    expect(cellInput.readOnly).toBe(true);
+
+    // Attempt edits & structural actions — all must be blocked
+    fireEvent.change(cellInput, { target: { value: 'Mallory' } });
+    expect((screen.getByTestId('csv-add-row-button') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('csv-delete-row-button') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('csv-add-col-button') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('csv-delete-col-button') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId('csv-add-row-button'));
+    fireEvent.click(screen.getByTestId('csv-delete-row-button'));
+    fireEvent.click(screen.getByTestId('csv-add-col-button'));
+    fireEvent.click(screen.getByTestId('csv-delete-col-button'));
+
+    // Visual sort works, but Apply Sort is disabled and does not mutate content
+    fireEvent.click(screen.getByTestId('csv-sort-col-0'));
+    const applySortBtn = screen.getByTestId('csv-apply-sort-button') as HTMLButtonElement;
+    expect(applySortBtn.disabled).toBe(true);
+    fireEvent.click(applySortBtn);
+    expect(onChange).not.toHaveBeenCalled();
+
+    // Filtering still works in read-only mode
+    fireEvent.change(screen.getByTestId('csv-search-input'), { target: { value: 'Bob' } });
+    expect(screen.getByTestId('csv-filter-count').textContent).toContain('1 /');
+  });
 });

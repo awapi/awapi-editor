@@ -394,6 +394,49 @@ describe('session settings and recent files', () => {
     expect(restored.tabs[1].content).toBe('hello');
   });
 
+  it('round-trips readOnly boolean per tab and ignores invalid non-boolean values', () => {
+    const saved = saveSession({
+      activeTabId: 'tab-1',
+      tabs: [
+        {
+          id: 'tab-1',
+          title: 'locked.txt',
+          filePath: '/workspace/locked.txt',
+          content: '',
+          isDirty: false,
+          readOnly: true,
+        },
+        {
+          id: 'tab-2',
+          title: 'bad.txt',
+          filePath: null,
+          content: 'abc',
+          isDirty: true,
+          readOnly: 'yes',
+        },
+      ],
+    });
+    expect(saved).toBe(true);
+
+    const restored = loadSession();
+    expect(restored.tabs[0].readOnly).toBe(true);
+    expect(restored.tabs[1].readOnly).toBeUndefined();
+  });
+
+  it('parses disallowOverwritePath in SaveDialogOptions', () => {
+    expect(
+      parseSaveDialogOptions({
+        defaultPath: '/work/a.txt',
+        suggestedName: 'a.txt',
+        disallowOverwritePath: '/work/a.txt',
+      }),
+    ).toEqual({
+      defaultPath: '/work/a.txt',
+      suggestedName: 'a.txt',
+      disallowOverwritePath: '/work/a.txt',
+    });
+  });
+
   describe('recent folders', () => {
     it('starts empty and ignores malformed or non-string entries', () => {
       expect(getRecentFolders()).toEqual([]);

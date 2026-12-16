@@ -17,6 +17,8 @@ export interface SessionTab {
   encoding?: EncodingKind;
   /** Per-tab editor theme override (light/dark). Undefined = follow global theme. */
   themeOverride?: 'light' | 'dark';
+  /** Per-tab read-only lock state. */
+  readOnly?: boolean;
   /** Per-tab cursor and scroll reading position. */
   viewState?: TabViewState;
 }
@@ -49,6 +51,7 @@ export function useSessionPersistence(
     eol?: EolKind;
     encoding?: EncodingKind;
     themeOverride?: 'light' | 'dark';
+    readOnly?: boolean;
     viewState?: TabViewState;
   }>,
   activeTabId: string | null,
@@ -83,6 +86,7 @@ export function useSessionPersistence(
         eol: tab.eol,
         encoding: tab.encoding,
         themeOverride: tab.themeOverride,
+        ...(tab.readOnly ? { readOnly: true } : {}),
         ...(viewState ? { viewState } : {}),
       };
     }),

@@ -171,6 +171,13 @@ class OrchestratorTests(unittest.TestCase):
             runner.worker(("t9", "space-1", "copilot"), self.tasks[1], "V",
                           "test-model:medium", {"reports": {}}, self.directory)
 
+    def test_desktop_without_tui_environment(self):
+        with patch.dict(runner.os.environ, {"HC_TERMINAL_ID": "t1"}, clear=True), \
+                patch.object(subprocess, "check_output", return_value=b'{"labels":{"herdr.space":"s1"}}') as lookup, \
+                patch.object(runner.shutil, "which", return_value="copilot"):
+            self.assertEqual(runner.desktop(), ("t1", "s1", "copilot"))
+            lookup.assert_called_once_with(["hc", "get", "t1", "--json"])
+
     def test_no_hidden_fallback(self):
         with patch.dict(runner.os.environ, {"HC_TERMINAL_ID": "t1"}), \
                 patch.object(subprocess, "check_output", return_value=b'{"labels":{}}'), \

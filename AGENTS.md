@@ -30,6 +30,8 @@ Awapi Editor is a fast, lightweight, universal text editor built specifically fo
   - [gitpush](./.agents/skills/gitpush/SKILL.md) — `/gitpush`: commit all changes with a meaningful Conventional Commits message and push.
   - [orchestrator](./.agents/skills/orchestrator/SKILL.md) — `/orchestrator`: run numbered release tasks in visible Herdr Desktop terminals. An explicit run authorizes one local commit per validated task, never a push. Only the Python controller commits, not phase workers.
 
+For Herdr Desktop sessions (`HC_TERMINAL_ID` present), use the project orchestrator directly. Let the controller verify the caller's `herdr.space` label. Skip the legacy `herdr` skill and its `HERDR_ENV` check; those apply only to the TUI.
+
 ## 🚨 CRITICAL: Testing Requirements
 - **Unit Tests are Mandatory:** Whenever you create a new method, function, or UI component—or modify an existing one—you MUST add and update the corresponding unit tests immediately.
 - Use `vitest` for all logic and state testing.

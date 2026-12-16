@@ -1,6 +1,6 @@
 ---
 name: orchestrator
-description: Run or preview a numbered Awapi release task range in visible Herdr Desktop tabs with separate Copilot CLI models for Analyze, Build and Validate. Use for /orchestrator, including requests to resume a range.
+description: Use for /orchestrator and numbered Awapi release tasks in Herdr Desktop (hc), including previews, resumes and deferred validation. This controller manages Desktop tabs directly; the Herdr TUI skill does not apply.
 ---
 
 # Orchestrator
@@ -13,17 +13,17 @@ or edit it yourself.
 
 ## Before running
 
-- Require Python 3.10+, Git, `hc`, authenticated native Copilot CLI
-  (`copilot.exe` on Windows), and project dependencies. Real execution needs
-  `HC_TERMINAL_ID` and the caller's `herdr.space` label. No optional Herdr
-  skill installation is required. See [Desktop labels](https://github.com/herdrdev/herdr-app/blob/master/src/SKILL.md)
-  and [hc run](https://github.com/herdrdev/herdr-core/blob/master/docs/commands.md#hc-run).
+- Preview first with Python 3.10+. No terminal checks are needed for previews.
+  For `--run`, let `desktop()` verify `HC_TERMINAL_ID`, the caller's
+  `herdr.space` label via `hc`, and the native Copilot CLI. Do not duplicate
+  these checks or probe `HERDR_ENV` or `herdr`. Real runs also need Git,
+  Copilot authentication and project dependencies.
 - Use a trusted, dedicated, clean checkout. Real runs use `--allow-all`
   and `--autopilot` in every worker and make **one local commit per
   validated task**. Do not run on an untrusted checkout. Never auto-commit
   setup work, stash user edits, push, tag, publish or run a second controller.
-- Read the inclusive first and last numbers and three Copilot model IDs from
-  the request. A single task uses the same number twice. Map unambiguous
+- Read the inclusive range and model IDs for the requested phases only.
+  A single task uses the same number twice. Map unambiguous
   display names to IDs, e.g. Opus 5.5 medium -> `claude-opus-5.5:medium`.
   Confirm missing or uncertain choices; never silently substitute another
   model. `/autopilot` in the prompt indicates intent, not a second shell command.
@@ -55,7 +55,7 @@ new prerequisite is outside the range, report the blocker and wait for an
 explicit new range. A deferred task is `todo`, not an interrupted `doing`
 task: run the new range normally, without `--resume`.
 
-## Recovery
+## Deferred validation
 
 When explicitly asked to postpone validation, preview with `--defer-validation`
 and run with `--defer-validation --analyze MODEL --build MODEL --run` (no
@@ -77,6 +77,8 @@ Only add `--validate MODEL --run` when execution is requested. One visible
 worker shares a focused test run and typecheck, reporting evidence separately
 per task. Failed prerequisites block dependents. Tasks outside the range stay
 untouched; the batch remains pending until the full range passes.
+
+## Recovery
 
 On failure stop. Identify the named tab, read the reason and check `git status`.
 Timeout, interruption or loss of the controller does **not** stop the worker.

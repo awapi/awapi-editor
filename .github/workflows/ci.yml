@@ -84,7 +84,7 @@ jobs:
           run_install: false
 
       - name: Setup just
-        uses: extractions/setup-just@v3
+        uses: extractions/setup-just@v4
 
       - name: just install
         run: just install

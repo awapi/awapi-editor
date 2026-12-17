@@ -5,6 +5,7 @@ Index of the project documentation. Open this file and use **Preview** to browse
 ## Documents
 
 - [Features & Roadmap](features.md) — current features and the planned core roadmap.
+- [Performance baseline](performance-baseline.md) — Electron measurements and proposed large-file thresholds.
 - [v0.6.0 Release TODO](v0.6.0-todo.md) — implementation tasks, acceptance criteria and release checks.
 - [Release Process](release-process.md) — how to cut and publish a release.
   - [Packaging targets](release-process.md#packaging-targets)

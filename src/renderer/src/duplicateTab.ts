@@ -16,6 +16,8 @@ export interface DuplicatableTabSource {
   imageViewMode?: 'preview' | 'code';
   readOnly?: boolean;
   gitDiff?: unknown;
+  clipboardDiff?: unknown;
+  paged?: unknown;
 }
 
 export interface DuplicatedTabData {
@@ -39,14 +41,14 @@ const COPY_SUFFIX_RE = /^(.*?)\s+\(copy(?:\s+\d+)?\)$/i;
 
 /**
  * Returns true if the tab can be duplicated into an independent untitled text tab.
- * Read-only Git diff tabs and binary raster image tabs cannot be duplicated.
+ * Diffs, paged files and binary raster images cannot be duplicated.
  * Text files, untitled buffers, and SVG tabs are allowed.
  */
 export function canDuplicateTab(
-  tab: Pick<DuplicatableTabSource, 'title' | 'filePath' | 'gitDiff'> | null | undefined,
+  tab: Pick<DuplicatableTabSource, 'title' | 'filePath' | 'gitDiff' | 'clipboardDiff' | 'paged'> | null | undefined,
 ): boolean {
   if (!tab) return false;
-  if (tab.gitDiff) return false;
+  if (tab.gitDiff || tab.clipboardDiff || tab.paged) return false;
   if (isRasterImagePath(tab.filePath ?? tab.title)) return false;
   return true;
 }

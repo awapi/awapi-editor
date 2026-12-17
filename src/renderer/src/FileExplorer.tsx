@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUp, ChevronDown, ChevronRight, FolderOpen, RefreshCw, ChevronsDownUp, Star, X } from 'lucide-react';
+import { ArrowUp, ChevronDown, ChevronRight, FolderOpen, ListFilter, RefreshCw, ChevronsDownUp, Star, X } from 'lucide-react';
+import './WorkspaceTools.css';
 import { useTheme } from './theme/ThemeContext';
 import { FileIcon, FolderIcon } from './FileIcon';
 import { GitStatusBadge } from './GitStatusBadge';
@@ -57,6 +58,39 @@ export interface ExplorerEntry {
   isDirectory: boolean;
 }
 
+export function getExplorerFilterExpandedPaths(
+  rootPath: string,
+  entriesByDir: Record<string, ExplorerEntry[]>,
+  query: string,
+): { matchingPaths: Set<string>; expandedPaths: Set<string> } {
+  const needle = query.trim().toLowerCase();
+  const matchingPaths = new Set<string>();
+  const expandedPaths = new Set<string>();
+  if (!needle) return { matchingPaths, expandedPaths };
+
+  const visit = (dirPath: string): boolean => {
+    const normDir = normalizePathForCompare(dirPath);
+    const entries = entriesByDir[normDir] ?? [];
+    let dirMatched = false;
+    for (const entry of entries) {
+      const match = entry.name.toLowerCase().includes(needle);
+      if (match) matchingPaths.add(entry.path);
+      if (entry.isDirectory) {
+        const childMatched = visit(entry.path);
+        if (match || childMatched) {
+          expandedPaths.add(entry.path);
+          dirMatched = true;
+        }
+      } else if (match) {
+        dirMatched = true;
+      }
+    }
+    return dirMatched;
+  };
+  visit(rootPath);
+  return { matchingPaths, expandedPaths };
+}
+
 export interface ExplorerTabItem {
   id: string;
   title: string;
@@ -81,6 +115,8 @@ interface FileExplorerProps {
   onCloseExplorer: () => void;
   /** Switches the File Explorer root to `dirPath` on the same instance. */
   onChangeRootFolder?: (dirPath: string) => void;
+  /** Called when a folder or file is selected in the tree for folder-scoped actions. */
+  onSelectedFolderChange?: (dirPath: string | null) => void;
   /** Records an explicit folder open (favorite click or "Open Folder as Root") in Open Recent. */
   onRecordRecentFolder?: (dirPath: string) => void;
   /** Bookmarked / favorite folder paths shown in the Favorites section. */
@@ -290,6 +326,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   onPickFolder,
   onCloseExplorer,
   onChangeRootFolder,
+  onSelectedFolderChange,
   onRecordRecentFolder,
   favoriteFolders = [],
   onToggleFavoriteFolder,
@@ -331,6 +368,8 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
   const [renameError, setRenameError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ExplorerEntry | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [filterQuery, setFilterQuery] = useState('');
+  const filterSnapshotRef = useRef<{ expanded: Set<string>; scrollTop: number } | null>(null);
 
   const expandedDirsRef = useRef<Set<string>>(expandedDirs);
   expandedDirsRef.current = expandedDirs;
@@ -502,6 +541,8 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
     expandedDirsRef.current = new Set();
     setExpandedDirs(new Set());
     setEntriesByDir({});
+    setFilterQuery('');
+    filterSnapshotRef.current = null;
     setRootError(null);
     setRootSectionExpanded(true);
     if (rootFolderPath) {
@@ -1015,6 +1056,9 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
     closeDeleteModal();
   };
 
+  const filterResult = React.useMemo(() => rootFolderPath && filterQuery.trim()
+    ? getExplorerFilterExpandedPaths(rootFolderPath, entriesByDir, filterQuery)
+    : null, [rootFolderPath, entriesByDir, filterQuery]);
   if (!isOpen) return null;
 
   const activeTab = tabs.find(t => t.id === activeTabId) ?? null;
@@ -1043,6 +1087,41 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
     return false;
   };
 
+  const applyFilterChange = (nextQuery: string) => {
+    if (!filterSnapshotRef.current) {
+      const tree = panelBodyRefs.current.folderTree;
+      filterSnapshotRef.current = {
+        expanded: new Set(expandedDirsRef.current),
+        scrollTop: tree?.scrollTop ?? 0,
+      };
+    }
+    setFilterQuery(nextQuery);
+    if (!nextQuery.trim()) {
+      const snapshot = filterSnapshotRef.current;
+      filterSnapshotRef.current = null;
+      if (snapshot) {
+        expandedDirsRef.current = snapshot.expanded;
+        setExpandedDirs(snapshot.expanded);
+        requestAnimationFrame(() => {
+          if (panelBodyRefs.current.folderTree) {
+            panelBodyRefs.current.folderTree.scrollTop = snapshot.scrollTop;
+          }
+        });
+      }
+      return;
+    }
+    if (rootFolderPath) {
+      const result = getExplorerFilterExpandedPaths(rootFolderPath, entriesByDir, nextQuery);
+      const next = new Set(expandedDirsRef.current);
+      result.expandedPaths.forEach(path => next.add(path));
+      expandedDirsRef.current = next;
+      setExpandedDirs(next);
+      for (const path of result.expandedPaths) {
+        if (!entriesByDir[normalizePathForCompare(path)]) void loadDirectory(path, false);
+      }
+    }
+  };
+
   const handleTreeItemKeyDown = (e: React.KeyboardEvent<HTMLDivElement>, entry: ExplorerEntry) => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     if (e.key === 'F2') {
@@ -1060,6 +1139,9 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
 
     return entries.map(entry => {
       if (entry.isDirectory) {
+        if (filterResult && !filterResult.matchingPaths.has(entry.path) && !filterResult.expandedPaths.has(entry.path)) {
+          return null;
+        }
         const expanded = isDirExpanded(entry.path);
         const folderHasDirty = isFolderDirty(entry.path);
         const folderGitStatus = getGitStatusForPath(gitIndex, entry.path, true);
@@ -1074,6 +1156,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
               title={entry.path}
               onClick={e => {
                 e.currentTarget.focus();
+                onSelectedFolderChange?.(entry.path);
                 toggleDirectory(entry.path);
               }}
               onKeyDown={e => handleTreeItemKeyDown(e, entry)}
@@ -1157,6 +1240,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
       }
 
       const normEntryPath = normalizePathForCompare(entry.path);
+      if (filterResult && !filterResult.matchingPaths.has(entry.path)) return null;
       const isSelected = normActiveFilePath === normEntryPath;
       const dirty = isFileDirty(entry.path);
       const fileGitStatus = getGitStatusForPath(gitIndex, entry.path, false);
@@ -1172,6 +1256,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
           title={entry.path}
           onClick={e => {
             e.currentTarget.focus();
+            onSelectedFolderChange?.(getParentDirPath(entry.path));
             onOpenFileFromTree(entry.path, { preview: true });
           }}
           onKeyDown={e => handleTreeItemKeyDown(e, entry)}
@@ -1776,11 +1861,35 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
             </div>
 
             {rootSectionExpanded && (
-              <div
-                ref={panelBodyRef('folderTree')}
-                role="tree"
-                aria-label={rootFolderName}
-                data-testid="explorer-tree"
+              <>
+                <div className="workspace-field explorer-filter" style={{ background: colors.background, color: colors.foreground, outlineColor: colors.tabBorder }}>
+                  <ListFilter size={14} />
+                  <input
+                    data-testid="explorer-filter-input"
+                    aria-label="Filter files and folders"
+                    value={filterQuery}
+                    placeholder="Filter files and folders"
+                    onChange={e => applyFilterChange(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Escape' && filterQuery) {
+                        e.stopPropagation();
+                        applyFilterChange('');
+                      }
+                    }}
+                  />
+                  {filterResult && <span role="status">{filterResult.matchingPaths.size}</span>}
+                  {filterQuery && (
+                    <button type="button" className="workspace-action" aria-label="Clear file filter" title="Clear filter (Esc)"
+                      onMouseDown={e => e.preventDefault()} onClick={() => applyFilterChange('')}>
+                      <X size={14} />
+                    </button>
+                  )}
+                </div>
+                <div
+                  ref={panelBodyRef('folderTree')}
+                  role="tree"
+                  aria-label={rootFolderName}
+                  data-testid="explorer-tree"
                 onContextMenu={e => {
                   e.preventDefault();
                   e.stopPropagation();
@@ -1804,10 +1913,15 @@ const FileExplorer: React.FC<FileExplorerProps> = ({
                   >
                     {rootError}
                   </div>
+                ) : filterResult?.matchingPaths.size === 0 ? (
+                  <div data-testid="explorer-filter-empty" style={{ padding: '10px 12px', fontSize: '12px', opacity: 0.75, overflowWrap: 'anywhere' }}>
+                    No files or folders match “{filterQuery}”.
+                  </div>
                 ) : (
                   renderTreeEntries(rootFolderPath, 0)
                 )}
               </div>
+              </>
             )}
           </div>
         ) : showNoFolderPlaceholder ? (

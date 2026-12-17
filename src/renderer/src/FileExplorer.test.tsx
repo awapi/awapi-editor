@@ -19,10 +19,24 @@ import FileExplorer, {
   clampMenuPosition,
   getRelativePath,
   getHidePanelLabel,
+  getExplorerFilterExpandedPaths,
   type ExplorerEntry,
 } from './FileExplorer';
 
 describe('FileExplorer utility functions', () => {
+  it('keeps matching files and their ancestor folders for Explorer filtering', () => {
+    const result = getExplorerFilterExpandedPaths('/repo', {
+      '/repo': [
+        { name: 'src', path: '/repo/src', isDirectory: true },
+        { name: 'README.md', path: '/repo/README.md', isDirectory: false },
+      ],
+      '/repo/src': [
+        { name: 'App.tsx', path: '/repo/src/App.tsx', isDirectory: false },
+      ],
+    }, 'app');
+    expect(result.expandedPaths.has('/repo/src')).toBe(true);
+    expect(result.matchingPaths.has('/repo/src/App.tsx')).toBe(true);
+  });
   it('normalizes paths and extracts basenames and parent directories across OS separators', () => {
     expect(normalizePathForCompare('C:\\Projects\\awapi\\')).toBe('C:/Projects/awapi');
     expect(getPathBasename('C:\\Projects\\awapi\\awapi-editor')).toBe('awapi-editor');
@@ -239,6 +253,16 @@ describe('FileExplorer component', () => {
       expect(screen.getByTestId('explorer-folder-samples')).toBeTruthy();
       expect(screen.getByTestId('explorer-file-package.json')).toBeTruthy();
     });
+
+    const filter = screen.getByLabelText('Filter files and folders');
+    fireEvent.change(filter, { target: { value: 'package.json' } });
+    expect(screen.queryByTestId('explorer-folder-samples')).toBeNull();
+    fireEvent.keyDown(filter, { key: 'Escape' });
+    expect(screen.getByTestId('explorer-folder-samples')).toBeTruthy();
+    fireEvent.change(filter, { target: { value: 'not-in-this-tree' } });
+    expect(screen.getByTestId('explorer-filter-empty')).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('Clear file filter'));
+    expect(screen.queryByTestId('explorer-filter-empty')).toBeNull();
 
     // Tree rows and Open Editors rows share one uniform row height
     for (const id of ['explorer-folder-samples', 'explorer-file-package.json', 'explorer-open-editor-tab-1']) {

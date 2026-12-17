@@ -3,140 +3,126 @@
 [![CI](https://github.com/awapi/awapi-editor/actions/workflows/ci.yml/badge.svg)](https://github.com/awapi/awapi-editor/actions/workflows/ci.yml)
 [![Release Builds](https://github.com/awapi/awapi-editor/actions/workflows/release.yml/badge.svg)](https://github.com/awapi/awapi-editor/actions/workflows/release.yml)
 
-AwapiEditor is a fast, lightweight, universal text editor built specifically for cross-platform usage across macOS, Windows, and Linux.
+AwapiEditor is a fast, cross-platform text editor for macOS, Windows, and Linux. It combines a Monaco editing experience with practical file management, split views, Git integration, previews, grids, and an integrated terminal.
 
 ![AwapiEditor Screenshot](docs/images/awapi_editor_screenshot.jpg)
 
-## ✨ Features
+## Start Editing
 
-- **Cross-Platform:** Runs seamlessly natively on macOS, Windows, and Linux.
-- **Modern Tech Stack:** Built on top of Electron, featuring a React 19 UI layer, strictly typed with TypeScript.
-- **Powerful Editor Engine:** Uses Monaco Editor (`@monaco-editor/react`) for a rich, high-performance coding experience.
-- **Integrated & External Terminals:** A built-in terminal panel (`` Ctrl+` `` to toggle, `` Ctrl+Shift+` `` for a new one) and **Open in External Terminal**, both starting in the current file's folder, with your choice of shell and terminal app in **Preferences**.
-- **Lightning Fast Build Tools:** Powered by Vite (`vite-plugin-electron`, `vite-plugin-electron-renderer`) for an unmatched developer experience and fast Hot Module Replacement (HMR).
-- **Secure architecture:** Strict separation between the Main, Preload, and Renderer processes.
+- Open files with `Cmd/Ctrl+O`, drag files into the window, or use **Quick Open** with `Cmd/Ctrl+Shift+E`.
+- Open a folder in the Explorer to browse, expand, create, rename, reveal, and delete files.
+- Create, duplicate, reorder, close, reopen, split, compare, or pop out tabs from the tab bar.
+- Save with `Cmd/Ctrl+S`, Save As with `Cmd/Ctrl+Shift+S`, or Save All with `Cmd/Ctrl+Shift+Alt+S`.
+- Unsaved buffers and layout state are restored after restart.
 
-👉 See the full [Features & Roadmap](docs/features.md) for a complete list of current capabilities and planned enhancements.
+## Common Workflows
 
-## � Installation
+### Find and change text
+
+Use `Cmd/Ctrl+F` to find, `Cmd/Ctrl+H` to replace, or `Cmd/Ctrl+Shift+F` to search open tabs or a folder. For folder replacements, choose **Preview changes**, review the affected files, then choose **Replace Selected**. Use `Ctrl+G` to jump to a line and column.
+
+### Work with files and folders
+
+Use the Explorer for project navigation and favorites. **Quick Open** searches open tabs, recent files, recent and favorite folders, and files in the current folder. Recent file and folder lists are maintained separately.
+
+### Compare and inspect
+
+Compare two open tabs in Diff View, open changes from Source Control, or use **Edit -> Compare with Clipboard** for a transient, read-only comparison with the active document.
+
+### Preview documents and data
+
+- Markdown and HTML documents can open in an embedded or popup preview.
+- Mermaid fences render as diagrams.
+- CSV and TSV files can switch between a spreadsheet grid and raw text.
+- PNG, JPEG, GIF, and WebP files open in an image viewer; SVG files support code and image views.
+- Raster image and SVG metadata is available in the status bar.
+
+### Use Git
+
+The Explorer reports repository state and the Source Control panel lists staged, unstaged, conflicted, and untracked changes. Supported workflows include diff, log, commit, stage, revert, branch, pull, and push actions.
+
+### Work with the terminal
+
+Toggle the integrated terminal with **Ctrl+`**. Open another session with **Ctrl+Shift+`**. **Open in External Terminal** from a tab or Explorer action starts in the file or folder location. Configure both shells and terminals in Preferences.
+
+### Customize and lock content
+
+Configure fonts, indentation, word wrap, minimap, line numbers, whitespace, and themes in Preferences. Per-tab read-only mode protects editing, grid changes, formatting, replace operations, and saving while keeping search, selection, and copying available.
+
+## Status and Productivity
+
+The status bar shows:
+
+- Cursor line and column
+- Selection size
+- Unicode character count
+- Word count
+- Unsaved content size and on-disk size
+- Line ending and language or encoding selectors
+- Read-only state and whitespace settings
+- Terminal visibility
+
+See [Features & Roadmap](docs/features.md) for the complete capability guide and [the v0.6.0 tracker](docs/v0.6.0-todo.md) for implementation and verification status.
+
+## Installation
 
 ### macOS
 
-**Option 1 — One-line install / update (no Gatekeeper prompt):**
+Install or update from Terminal:
 
-Run this in Terminal to automatically download the latest release, install **AwapiEditor** to `/Applications`, and clear macOS quarantine attributes:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/awapi/awapi-editor/main/scripts/install-macos.sh | bash
 ```
 
-**Option 2 — Manual `.dmg` download:**
+Or download the latest `.dmg` from [GitHub Releases](https://github.com/awapi/awapi-editor/releases). Because the app is ad-hoc signed, clear the quarantine attribute once if needed:
 
-1. Download the latest `.dmg` from the [Releases](https://github.com/awapi/awapi-editor/releases) page.
-2. Open the `.dmg` and drag **AwapiEditor** into your `/Applications` folder.
-3. Because the app is ad-hoc signed without an Apple Developer certificate, macOS Gatekeeper will warn on first launch. Right-click (or Control-click) **AwapiEditor.app** → **Open** → **Open** (or go to **System Settings → Privacy & Security → Open Anyway**).
-   Alternatively, run this once in Terminal:
-   ```bash
-   xattr -cr "/Applications/AwapiEditor.app"
-   ```
-4. Launch AwapiEditor normally from Launchpad or Spotlight.
+```bash
+xattr -cr "/Applications/AwapiEditor.app"
+```
 
 ### Windows
 
-1. Download the latest `.msi` or `.exe` installer from the [Releases](https://github.com/awapi/awapi-editor/releases) page.
-2. Because the app is currently **not code-signed**, Windows Defender SmartScreen will show a *"Windows protected your PC"* warning on first run. Click **More info** → **Run anyway** to proceed.
-3. Follow the on-screen installer steps.
+Download the `.msi` or `.exe` from [GitHub Releases](https://github.com/awapi/awapi-editor/releases). The app is not currently code-signed, so choose **More info -> Run anyway** if SmartScreen appears.
 
 ### Linux
 
-**Option 1 — AppImage (portable, no install required):**
+Download an `.AppImage` and run it directly:
 
-1. Download the latest `.AppImage` from the [Releases](https://github.com/awapi/awapi-editor/releases) page.
-2. Make it executable and run it:
-   ```bash
-   chmod +x AwapiEditor-*.AppImage
-   ./AwapiEditor-*.AppImage
-   ```
-
-**Option 2 — Debian/Ubuntu installer (`.deb`):**
-
-1. Download the latest `.deb` from the [Releases](https://github.com/awapi/awapi-editor/releases) page.
-2. Install it:
-   ```bash
-   sudo dpkg -i AwapiEditor-*.deb
-   ```
-3. Launch AwapiEditor from your application menu or run `awapi-editor` in a terminal.
-
----
-
-## �🚀 Getting Started
-
-### Prerequisites
-
-- **Node.js** (v22 or newer)
-- **pnpm** (v10 or newer)
-- [just](https://github.com/casey/just) command runner (optional, but highly recommended)
-- **Linux only:** a C/C++ toolchain and Python 3 (e.g. `sudo apt install build-essential python3`). The integrated terminal's `node-pty` module ships prebuilt binaries for macOS and Windows but is compiled during `pnpm install` on Linux.
-
-### Installation
-
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/awapi/awapi-editor.git
-   cd awapi-editor
-   ```
-
-2. Install dependencies:
-   ```bash
-   pnpm install
-   # or with just:
-   just install
-   ```
-
-### Running the App
-
-Start the development server with Hot Module Replacement (HMR) for the renderer and auto-restart for the main process:
 ```bash
-pnpm run dev
-# or with just:
-just dev
+chmod +x AwapiEditor-*.AppImage
+./AwapiEditor-*.AppImage
 ```
 
-### Testing & Typechecking
+Or install a downloaded `.deb` package:
 
-All core application logic requires testing via Vitest. Ensure everything passes before submitting changes.
+```bash
+sudo dpkg -i AwapiEditor-*.deb
+```
+
+The integrated terminal requires glibc 2.34 or newer.
+
+## Development
+
+Prerequisites:
+
+- Node.js 22 or newer
+- pnpm 10 or newer
+
+```bash
+git clone https://github.com/awapi/awapi-editor.git
+cd awapi-editor
+pnpm install
+pnpm run dev
+```
+
+Run verification:
+
 ```bash
 pnpm run test
-# or with just:
-just test
-
-# Check for TypeScript issues explicitly:
 pnpm run typecheck
-# or:
-just typecheck
+pnpm run build
 ```
 
-### Packaging & Release
+## License
 
-To build the application for your current operating system:
-```bash
-pnpm run package
-# or:
-just build
-```
-
-To automatically trigger a version tag and GitHub Actions build:
-```bash
-just release-next          # next version, e.g. 0.4.9 -> 0.5.0 (draft release)
-just release-next publish  # same, and publish once CI finishes
-just release 0.2.0         # explicit version
-```
-
-## 🤝 Contributing
-
-We heartily welcome contributions! Please see our [Contributing Guidelines](CONTRIBUTING.md) for details on our code structure, development workflow, testing requirements, and how to submit pull requests.
-
-Please also adhere to our [Code of Conduct](CODE_OF_CONDUCT.md).
-
-## 📄 License
-
-This project is licensed under the [Apache License 2.0](LICENSE).
+Licensed under the [Apache License 2.0](LICENSE).

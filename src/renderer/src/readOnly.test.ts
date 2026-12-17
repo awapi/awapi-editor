@@ -8,6 +8,12 @@ import {
 } from './readOnly';
 
 describe('readOnly helpers', () => {
+  it('never unlocks or mutates paged views', () => {
+    const tab = { paged: {}, readOnly: false };
+    expect(canMutateTab(tab)).toBe(false);
+    expect(canToggleReadOnly(tab)).toBe(false);
+    expect(toggleReadOnlyFlag(tab)).toBe(tab);
+  });
   it('identifies read-only and mutable tabs accurately', () => {
     expect(isTabReadOnly(null)).toBe(false);
     expect(isTabReadOnly(undefined)).toBe(false);
@@ -15,6 +21,7 @@ describe('readOnly helpers', () => {
     expect(isTabReadOnly({ readOnly: false })).toBe(false);
     expect(isTabReadOnly({ readOnly: true })).toBe(true);
     expect(isTabReadOnly({ gitDiff: { repoRoot: '/repo', filePath: 'a.ts' } })).toBe(true);
+    expect(isTabReadOnly({ clipboardDiff: { original: 'a', modified: 'b' } })).toBe(true);
 
     expect(canMutateTab(null)).toBe(false);
     expect(canMutateTab({})).toBe(true);
@@ -27,6 +34,7 @@ describe('readOnly helpers', () => {
     expect(canToggleReadOnly(null)).toBe(false);
     expect(canToggleReadOnly({})).toBe(true);
     expect(canToggleReadOnly({ gitDiff: { filePath: 'a.ts' } })).toBe(false);
+    expect(canToggleReadOnly({ clipboardDiff: { original: 'a', modified: 'b' } })).toBe(false);
   });
 
   it('flips readOnly while preserving pending edits and dirty state', () => {

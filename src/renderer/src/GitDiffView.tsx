@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import * as MonacoReact from '@monaco-editor/react';
 import type { ThemeColors } from './theme/ThemeContext';
-import { GIT_ERROR_COLOR, gitButtonStyle } from './GitDialogCommon';
+import { GIT_ERROR_COLOR } from './GitDialogCommon';
+import { Clipboard, Columns2, FileText, Lock, RefreshCw, Rows2 } from 'lucide-react';
+import './WorkspaceTools.css';
 import { inferLanguageFromFilename } from './languages';
 import { getGitTargetCwd, type GitTarget } from './gitMenu';
 import { formatEditorFontFamilyForCss } from '../../shared/editorPreferences';
@@ -47,7 +49,15 @@ export function getGitDiffLabels(target: GitTarget): { original: string; modifie
 }
 
 export interface GitDiffViewProps {
-  target: GitTarget;
+  target?: GitTarget;
+  /** Direct, transient text diff (for example, clipboard vs active document). */
+  directDiff?: {
+    original: string;
+    modified: string;
+    originalLabel: string;
+    modifiedLabel: string;
+    language?: string;
+  };
   colors: ThemeColors;
   isLightTheme: boolean;
   /** Changing this re-fetches the diff (e.g. after a save or a git action). */
@@ -69,6 +79,7 @@ export interface GitDiffViewProps {
  */
 export const GitDiffView: React.FC<GitDiffViewProps> = ({
   target,
+  directDiff,
   colors,
   isLightTheme,
   reloadToken = 0,
@@ -90,13 +101,20 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
     }
   };
 
-  const toggleStyle = (active: boolean): React.CSSProperties => ({
-    ...gitButtonStyle(colors, active ? 'primary' : 'secondary'),
-    padding: '3px 10px',
-    fontSize: '12px',
-  });
-
   useEffect(() => {
+    if (directDiff) {
+      setState({
+        kind: 'ready',
+        original: directDiff.original,
+        modified: directDiff.modified,
+        binary: false,
+      });
+      return;
+    }
+    if (!target) {
+      setState({ kind: 'error', error: 'No diff target was provided.' });
+      return;
+    }
     let cancelled = false;
     void window.electronAPI.getGitDiff(getGitTargetCwd(target), target.path, getGitDiffOptions(target)).then(res => {
       if (cancelled) return;
@@ -105,7 +123,7 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [target, reloadToken, manualReload]);
+  }, [target, directDiff, reloadToken, manualReload]);
 
   useEffect(() => {
     if (!refreshOnFocus) return;
@@ -114,48 +132,53 @@ export const GitDiffView: React.FC<GitDiffViewProps> = ({
     return () => window.removeEventListener('focus', onFocus);
   }, [refreshOnFocus]);
 
-  const language = inferLanguageFromFilename(target.path);
-  const labels = getGitDiffLabels(target);
+  const language = directDiff?.language ?? (target ? inferLanguageFromFilename(target.path) : 'plaintext');
+  const labels = directDiff
+    ? { original: directDiff.originalLabel, modified: directDiff.modifiedLabel }
+    : target
+      ? getGitDiffLabels(target)
+      : { original: 'Original', modified: 'Modified' };
 
   return (
     <div data-testid="git-diff-view" style={{ display: 'flex', flexDirection: 'column', gap: '6px', flex: 1, height: '100%', minHeight: 0 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+      <div className="comparison-header" style={{ color: colors.foreground, '--accent': colors.tabBorder } as React.CSSProperties}>
         {viewMode === 'sideBySide' ? (
           <>
-            <span style={{ flex: 1, opacity: 0.7 }}>{labels.original}</span>
-            <span style={{ flex: 1, opacity: 0.7 }}>{labels.modified}</span>
+            <span title={labels.original}>{directDiff && <Clipboard size={14} />}<b>{labels.original}</b></span>
+            <span title={labels.modified}>{directDiff && <FileText size={14} />}<b>{labels.modified}</b></span>
           </>
         ) : (
-          <span style={{ flex: 1, opacity: 0.7 }}>{labels.original} → {labels.modified}</span>
+          <span title={`${labels.original} → ${labels.modified}`}><b>{labels.original} → {labels.modified}</b></span>
         )}
-        <div role="group" aria-label="Diff layout" style={{ display: 'flex', gap: '4px', flexShrink: 0 }}>
+        <div role="group" aria-label="Diff layout">
+          {directDiff && <span className="comparison-lock" title="Read-only comparison"><Lock size={12} />Read-only</span>}
           <button
             type="button"
             data-testid="git-diff-side-by-side"
             aria-pressed={viewMode === 'sideBySide'}
             onClick={() => changeViewMode('sideBySide')}
-            style={toggleStyle(viewMode === 'sideBySide')}
+            className="workspace-action" aria-label="Side by side" title="Side by side"
           >
-            Side by side
+            <Columns2 size={14} /><span>Side by side</span>
           </button>
           <button
             type="button"
             data-testid="git-diff-inline"
             aria-pressed={viewMode === 'inline'}
             onClick={() => changeViewMode('inline')}
-            style={toggleStyle(viewMode === 'inline')}
+            className="workspace-action" aria-label="Inline" title="Inline"
           >
-            Inline
+            <Rows2 size={14} /><span>Inline</span>
           </button>
-          <button
+          {!directDiff && <button
             type="button"
             data-testid="git-diff-refresh"
             title="Refresh diff"
             onClick={() => setManualReload(n => n + 1)}
-            style={toggleStyle(false)}
+            className="workspace-action" aria-label="Refresh diff"
           >
-            Refresh
-          </button>
+            <RefreshCw size={14} />
+          </button>}
           {toolbarExtra}
         </div>
       </div>

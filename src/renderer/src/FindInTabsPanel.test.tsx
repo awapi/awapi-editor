@@ -220,7 +220,9 @@ describe('FindInTabsPanel & searchInTabs / replaceAllInTabs', () => {
         expect(screen.getByTestId('find-in-tabs-summary').textContent).toContain('3 matches in 2 tabs'),
       );
 
-      fireEvent.click(screen.getByTestId('find-in-tabs-match-tab-2-0'));
+      const hit = screen.getByTestId('find-in-tabs-match-tab-2-0');
+      expect(hit.querySelector('mark')?.textContent).toBe('HELLO');
+      fireEvent.click(hit);
       expect(onSelectMatch).toHaveBeenCalledWith(
         expect.objectContaining({
           tabId: 'tab-2',
@@ -228,6 +230,52 @@ describe('FindInTabsPanel & searchInTabs / replaceAllInTabs', () => {
           column: 9,
         }),
       );
+    });
+
+    it('reports skipped paged files and never offers placeholder text for replacement', async () => {
+      vi.stubGlobal('electronAPI', {
+        listQuickOpenFiles: vi.fn().mockResolvedValue({ ok: true, files: ['/tmp/log'] }),
+        readFile: vi.fn().mockResolvedValue({ paged: {}, content: 'partial' }),
+      });
+      try {
+        render(<ThemeProvider><FindInTabsPanel isOpen tabs={SAMPLE_TABS} folderScopePath="/tmp"
+          onClose={vi.fn()} onSelectMatch={vi.fn()} onReplaceAllInTabs={vi.fn()} onReplaceInFolder={vi.fn()} /></ThemeProvider>);
+        fireEvent.change(screen.getByLabelText('Search scope'), { target: { value: 'current-folder' } });
+        fireEvent.change(screen.getByLabelText('Find'), { target: { value: 'partial' } });
+        await screen.findByText(/skipped .*1 large/);
+        expect(screen.getByText('Preview changes').hasAttribute('disabled')).toBe(true);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('reviews the actual regex edits, invalidates stale previews and confirms only selected files', async () => {
+      const replace = vi.fn().mockResolvedValue('1 file updated');
+      vi.stubGlobal('electronAPI', {
+        listQuickOpenFiles: vi.fn().mockResolvedValue({ ok: true, files: ['/tmp/one.txt', '/tmp/two.txt'] }),
+      });
+      try {
+        render(<ThemeProvider><FindInTabsPanel isOpen tabs={SAMPLE_TABS} folderScopePath="/tmp"
+          onClose={vi.fn()} onSelectMatch={vi.fn()} onReplaceAllInTabs={vi.fn()} onReplaceInFolder={replace} /></ThemeProvider>);
+        fireEvent.change(screen.getByLabelText('Search scope'), { target: { value: 'current-folder' } });
+        fireEvent.click(screen.getByLabelText('Use Regular Expression'));
+        fireEvent.change(screen.getByLabelText('Find'), { target: { value: '(hell)o' } });
+        fireEvent.change(screen.getByLabelText('Replace with'), { target: { value: '$1!' } });
+        await screen.findByText('3 folder matches');
+        fireEvent.click(screen.getByText('Preview changes'));
+        expect((await screen.findByText('Hell! world')).tagName).toBe('INS');
+        fireEvent.change(screen.getByLabelText('Replace with'), { target: { value: 'hi' } });
+        expect(screen.queryByTestId('folder-replace-preview')).toBeNull();
+        fireEvent.click(screen.getByText('Preview changes'));
+        fireEvent.click((await screen.findAllByRole('checkbox'))[1]);
+        fireEvent.click(screen.getByText('Replace Selected'));
+        expect(replace).toHaveBeenCalledWith([expect.objectContaining({
+          filePath: '/tmp/one.txt', replacement: 'hi world\nhi again\nGoodbye',
+        })]);
+        expect(await screen.findByText('1 file updated')).toBeTruthy();
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
 
     it('replaces all matches across open tabs when Replace All in Tabs is clicked', async () => {

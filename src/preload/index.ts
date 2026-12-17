@@ -1,5 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { EncodingKind } from '../shared/encodings';
+import type { FilePage, PagedFile } from '../shared/largeFile';
+import type { OpenedFile } from './globals';
 import type { PtyCreateOptions, PtyCreateResult, PtyDataEvent, PtyExitEvent, TerminalChoices } from '../shared/terminal';
 import type { DiagramOpenRequest, DiagramRef, DiagramSyncRequest, DiagramWindowData } from '../shared/diagram';
 import type {
@@ -30,10 +32,10 @@ interface MarkdownPreviewPayload {
 
 export const electronAPI = {
   /** Resolves with every file that could be read, or null if canceled / none could be read. */
-  openFileDialog: () =>
-    ipcRenderer.invoke('dialog:openFile') as Promise<
-      Array<{ filePath: string; content: string; eol: 'LF' | 'CRLF'; encoding?: EncodingKind; byteSize?: number }> | null
-    >,
+  openFileDialog: () => ipcRenderer.invoke('dialog:openFile') as Promise<OpenedFile[] | null>,
+  /** The main process validates size, timestamp and page bounds before reading. */
+  readLargePage: (filePath: string, file: PagedFile, index: number) =>
+    ipcRenderer.invoke('file:readLargePage', filePath, file, index) as Promise<FilePage>,
   saveFileDialog: (
     filePath: string | null,
     content: string,
@@ -186,12 +188,7 @@ export const electronAPI = {
   confirmReopenWithEncoding: (tabTitle: string, encodingLabel: string) =>
     ipcRenderer.invoke('dialog:confirmReopenWithEncoding', tabTitle, encodingLabel) as Promise<boolean>,
   onExternalFileChange: (
-    callback: (data: {
-      filePath: string;
-      content: string;
-      eol: 'LF' | 'CRLF';
-      encoding?: EncodingKind;
-    }) => void,
+    callback: (data: OpenedFile) => void,
   ) => ipcRenderer.on('file:externalChange', (_, data) => callback(data)),
   onExternalFileDelete: (callback: (data: { filePath: string }) => void) =>
     ipcRenderer.on('file:externalDelete', (_, data) => callback(data)),
@@ -248,6 +245,11 @@ export const electronAPI = {
   onToggleTerminal: (callback: () => void) => ipcRenderer.on('menu:toggleTerminal', () => callback()),
   onNewTerminal: (callback: () => void) => ipcRenderer.on('menu:newTerminal', () => callback()),
   onToggleDiffView: (callback: () => void) => ipcRenderer.on('menu:toggleDiffView', () => callback()),
+  onCompareWithClipboard: (callback: () => void) => {
+    const listener = () => callback();
+    ipcRenderer.on('menu:compareClipboard', listener);
+    return () => ipcRenderer.removeListener('menu:compareClipboard', listener);
+  },
   getAlwaysOnTop: () => ipcRenderer.invoke('window:getAlwaysOnTop') as Promise<boolean>,
   setAlwaysOnTop: (flag: boolean) => ipcRenderer.invoke('window:setAlwaysOnTop', flag) as Promise<boolean>,
   toggleAlwaysOnTop: () => ipcRenderer.invoke('window:toggleAlwaysOnTop') as Promise<boolean>,
@@ -360,6 +362,7 @@ export const electronAPI = {
     ipcRenderer.removeAllListeners('menu:showAllSidebarPanels');
     ipcRenderer.removeAllListeners('menu:toggleSplitView');
     ipcRenderer.removeAllListeners('menu:toggleDiffView');
+    ipcRenderer.removeAllListeners('menu:compareClipboard');
     ipcRenderer.removeAllListeners('window:alwaysOnTopChanged');
     ipcRenderer.removeAllListeners('window:closeRequested');
     ipcRenderer.removeAllListeners('menu:textOperation');

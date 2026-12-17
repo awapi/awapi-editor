@@ -1,6 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { CaseSensitive, ChevronRight, FileText, Regex, Replace, Search, WholeWord, X } from 'lucide-react';
+import './WorkspaceTools.css';
 import { useTheme } from './theme/ThemeContext';
 import { useDebouncedValue } from './useDebouncedValue';
+import { isRasterImagePath } from '../../shared/images';
+import { buildFolderReplacePreviews, matchesGlobList, type FolderReplacePreview, type FolderSearchFileResult } from '../../shared/folderSearch';
 
 /** Delay before the query (and edited tab content) is searched. */
 export const FIND_IN_TABS_DEBOUNCE_MS = 150;
@@ -13,6 +17,9 @@ export interface SearchableTab {
   filePath: string | null;
   content: string;
   readOnly?: boolean;
+  isDirty?: boolean;
+  eol?: 'LF' | 'CRLF';
+  encoding?: string;
 }
 
 export interface SearchOptions {
@@ -163,6 +170,24 @@ export function expandReplacement(
   return result;
 }
 
+function replaceMatches(content: string, regex: RegExp, replacement: string, useRegex = false) {
+  let replacements = 0;
+  const updated = content.split('\n').map(line =>
+    line.replace(regex, (...args: unknown[]) => {
+      const matched = args[0] as string;
+      if (!matched.length) return matched;
+      replacements++;
+      if (!useRegex) return replacement;
+      const hasGroups = typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null;
+      const groups = hasGroups ? args[args.length - 1] as Record<string, string | undefined> : undefined;
+      const positionIndex = args.length - (hasGroups ? 3 : 2);
+      const captures = args.slice(1, positionIndex) as (string | undefined)[];
+      return expandReplacement(replacement, matched, captures, args[positionIndex] as number, line, groups);
+    }),
+  ).join('\n');
+  return updated === content ? undefined : { content: updated, replacements };
+}
+
 /**
  * Replaces all occurrences of `query` with `replacement` across all provided
  * tabs. Returns the updated content per tab and the total replacement count.
@@ -202,31 +227,10 @@ export function replaceAllInTabs(
       if (hasMatch) skippedReadOnlyTabs++;
       continue;
     }
-    let tabCount = 0;
-    const nextContent = tab.content
-      .split('\n')
-      .map(line =>
-        line.replace(regex, (...args: unknown[]) => {
-          const matched = args[0] as string;
-          // Empty matches are never listed by searchInTabs, so leave them alone.
-          if (matched.length === 0) return matched;
-          tabCount++;
-          if (!options.useRegex) return replacement;
-          const hasNamedGroups = typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null;
-          const namedGroups = hasNamedGroups
-            ? (args[args.length - 1] as Record<string, string | undefined>)
-            : undefined;
-          const tail = hasNamedGroups ? 3 : 2;
-          const captures = args.slice(1, args.length - tail) as (string | undefined)[];
-          const position = args[args.length - tail] as number;
-          return expandReplacement(replacement, matched, captures, position, line, namedGroups);
-        }),
-      )
-      .join('\n');
-
-    if (tabCount > 0 && nextContent !== tab.content) {
-      updatedByTabId[tab.id] = { content: nextContent, replacements: tabCount };
-      totalReplacements += tabCount;
+    const update = replaceMatches(tab.content, regex, replacement, options.useRegex);
+    if (update) {
+      updatedByTabId[tab.id] = update;
+      totalReplacements += update.replacements;
     }
   }
 
@@ -236,14 +240,20 @@ export function replaceAllInTabs(
 interface FindInTabsPanelProps {
   isOpen: boolean;
   tabs: SearchableTab[];
+  folderScopePath?: string | null;
+  selectedFolderPath?: string | null;
+  onReplaceInFolder?: (previews: FolderReplacePreview[]) => Promise<string>;
   onClose: () => void;
-  onSelectMatch: (match: TabSearchMatch) => void;
+  onSelectMatch: (match: TabSearchMatch) => void | Promise<string | null>;
   onReplaceAllInTabs: (updatedByTabId: Record<string, { content: string; replacements: number }>) => void;
 }
 
 const FindInTabsPanel: React.FC<FindInTabsPanelProps> = ({
   isOpen,
   tabs,
+  folderScopePath,
+  selectedFolderPath,
+  onReplaceInFolder,
   onClose,
   onSelectMatch,
   onReplaceAllInTabs,
@@ -255,6 +265,23 @@ const FindInTabsPanel: React.FC<FindInTabsPanelProps> = ({
   const [wholeWord, setWholeWord] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [scope, setScope] = useState<'tabs' | 'current-folder' | 'selected-folder'>('tabs');
+  const [includeGlobs, setIncludeGlobs] = useState('');
+  const [excludeGlobs, setExcludeGlobs] = useState('');
+  const [folderMatches, setFolderMatches] = useState<TabSearchMatch[]>([]);
+  const [folderStatus, setFolderStatus] = useState<string | null>(null);
+  const [folderPreviews, setFolderPreviews] = useState<FolderReplacePreview[]>([]);
+  const folderScanRequestRef = useRef(0);
+  const previewRequest = useRef(0);
+  const [busy, setBusy] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const folder = scope === 'selected-folder' ? selectedFolderPath : folderScopePath;
+
+  useEffect(() => {
+    previewRequest.current++;
+    setFolderPreviews([]);
+    setStatusMessage(null);
+  }, [query, replacement, scope, folder, caseSensitive, wholeWord, useRegex, includeGlobs, excludeGlobs, isOpen]);
 
   // Search on debounced inputs so typing (in the query box or the editor)
   // doesn't re-scan every tab on each keystroke, and memoize so unrelated
@@ -265,15 +292,147 @@ const FindInTabsPanel: React.FC<FindInTabsPanelProps> = ({
 
   const { matches, error, truncated } = useMemo(
     () =>
-      isOpen
+      isOpen && scope === 'tabs'
         ? searchInTabs(searchTabs, searchQuery, { caseSensitive, wholeWord, useRegex }, MAX_FIND_IN_TABS_RESULTS)
         : { matches: [] as TabSearchMatch[] },
-    [isOpen, searchTabs, searchQuery, caseSensitive, wholeWord, useRegex],
+    [isOpen, scope, searchTabs, searchQuery, caseSensitive, wholeWord, useRegex],
   );
+
+  useEffect(() => {
+    setFolderPreviews([]);
+    if (!isOpen || scope === 'tabs') {
+      setFolderMatches([]);
+      setFolderStatus(null);
+      return;
+    }
+    const root = scope === 'selected-folder' ? selectedFolderPath : folderScopePath;
+    if (!root || !searchQuery) {
+      setFolderMatches([]);
+      setFolderStatus(root ? null : 'Choose or open a folder first.');
+      return;
+    }
+
+    const requestId = ++folderScanRequestRef.current;
+    let cancelled = false;
+    setFolderMatches([]);
+    setFolderStatus('Scanning folder…');
+
+    void (async () => {
+      try {
+        const w = window as any;
+        if (!w.electronAPI?.listQuickOpenFiles) {
+          setFolderStatus('Folder search is unavailable.');
+          return;
+        }
+        const scan = await w.electronAPI.listQuickOpenFiles(root, requestId);
+        if (cancelled || scan.cancelled) return;
+        if (!scan.ok) {
+          setFolderStatus(scan.error || 'Could not scan folder.');
+          return;
+        }
+
+        const include = includeGlobs.split(',').map(v => v.trim()).filter(Boolean);
+        const exclude = excludeGlobs.split(',').map(v => v.trim()).filter(Boolean);
+        const { regex, error: regexError } = buildSearchRegex(searchQuery, {
+          caseSensitive,
+          wholeWord,
+          useRegex,
+        });
+        if (regexError || !regex) {
+          setFolderStatus(regexError ? `Invalid regex: ${regexError}` : null);
+          return;
+        }
+
+        const openByPath = new Map(
+          tabs
+            .filter(tab => tab.filePath)
+            .map(tab => [tab.filePath as string, tab]),
+        );
+        const nextMatches: TabSearchMatch[] = [];
+        let unreadable = 0;
+        let binary = 0;
+        let paged = 0;
+        for (const filePath of scan.files) {
+          if (cancelled) return;
+          if (!matchesGlobList(filePath, include, exclude)) continue;
+          if (isRasterImagePath(filePath)) {
+            binary++;
+            continue;
+          }
+          let content: string | null = null;
+          const openTab = openByPath.get(filePath);
+          if (openTab) {
+            content = openTab.content;
+          } else if (w.electronAPI?.readFile) {
+            try {
+              const opened = await w.electronAPI.readFile(filePath, { trackRecent: false });
+              if (opened?.paged) {
+                paged++;
+                continue;
+              }
+              content = opened?.content ?? null;
+            } catch {
+              unreadable++;
+              continue;
+            }
+          }
+          if (content === null) {
+            unreadable++;
+            continue;
+          }
+          if (content.includes('\u0000')) {
+            binary++;
+            continue;
+          }
+          const lines = content.split('\n');
+          for (let i = 0; i < lines.length && nextMatches.length < MAX_FIND_IN_TABS_RESULTS; i++) {
+            regex.lastIndex = 0;
+            let match: RegExpExecArray | null;
+            while ((match = regex.exec(lines[i])) !== null) {
+              if (match[0].length === 0) {
+                regex.lastIndex++;
+                continue;
+              }
+              if (nextMatches.length >= MAX_FIND_IN_TABS_RESULTS) break;
+              const tabTitle = filePath.split(/[\\/]/).pop() || filePath;
+              nextMatches.push({
+                tabId: openTab?.id ?? `folder:${filePath}`,
+                tabTitle,
+                filePath,
+                lineNumber: i + 1,
+                column: match.index + 1,
+                matchLength: match[0].length,
+                lineText: lines[i],
+                matchText: match[0],
+              });
+            }
+          }
+        }
+        if (!cancelled) {
+          setFolderMatches(nextMatches);
+          const suffix = unreadable + binary + paged > 0
+            ? `; skipped ${binary} binary, ${unreadable} unreadable, ${paged} large`
+            : '';
+          setFolderStatus(nextMatches.length === 0 ? `No matches found${suffix}.`
+            : suffix ? `${nextMatches.length} matches${suffix}` : null);
+        }
+      } catch {
+        if (!cancelled) setFolderStatus('Folder search failed.');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      void window.electronAPI?.cancelQuickOpen?.(requestId);
+    };
+  }, [isOpen, scope, folderScopePath, selectedFolderPath, searchQuery, includeGlobs, excludeGlobs, caseSensitive, wholeWord, useRegex, tabs, refresh]);
+
+  const effectiveMatches = scope === 'tabs' ? matches : folderMatches;
+  const effectiveError = scope === 'tabs' ? error : undefined;
 
   const matchesByTab = useMemo(() => {
     const groups = new Map<string, { tabTitle: string; filePath: string | null; items: TabSearchMatch[] }>();
-    for (const match of matches) {
+    for (const match of effectiveMatches) {
       const existing = groups.get(match.tabId);
       if (existing) {
         existing.items.push(match);
@@ -286,14 +445,68 @@ const FindInTabsPanel: React.FC<FindInTabsPanelProps> = ({
       }
     }
     return groups;
-  }, [matches]);
+  }, [effectiveMatches]);
 
   if (!isOpen) return null;
 
-  const replaceAllDisabled = !query || searchPending || !!error || matches.length === 0;
+  const replaceAllDisabled = busy || !query || searchPending || !!effectiveError || effectiveMatches.length === 0 ||
+    (scope !== 'tabs' && !onReplaceInFolder);
 
   const handleReplaceAll = () => {
     if (replaceAllDisabled) return;
+    if (scope !== 'tabs' && onReplaceInFolder) {
+      const request = ++previewRequest.current;
+      setBusy(true);
+      setStatusMessage('Preparing preview…');
+      void (async () => {
+        const uniquePaths = new Set(effectiveMatches.map(match => match.filePath));
+        const openByPath = new Map(tabs.map(tab => [tab.filePath, tab]));
+        const files: FolderSearchFileResult[] = [];
+        let unreadable = 0;
+        for (const filePath of uniquePaths) {
+          if (request !== previewRequest.current) return;
+          if (!filePath) continue;
+          const open = openByPath.get(filePath);
+          if (open) {
+            files.push({
+              filePath,
+              content: open.content,
+              eol: open.eol ?? 'LF',
+              encoding: open.encoding,
+              readOnly: open.readOnly,
+              isOpen: true,
+              isDirty: open.isDirty,
+            });
+          } else {
+            try {
+              const opened = await window.electronAPI.readFile(filePath, { trackRecent: false });
+              if (opened && !opened.paged) {
+                files.push({
+                  filePath,
+                  content: opened.content,
+                  eol: opened.eol ?? 'LF',
+                  encoding: opened.encoding,
+                  isOpen: false,
+                  isDirty: false,
+                });
+              } else unreadable++;
+            } catch {
+              unreadable++;
+            }
+          }
+        }
+        if (request !== previewRequest.current) return;
+        const { regex } = buildSearchRegex(searchQuery, { caseSensitive, wholeWord, useRegex });
+        if (!regex) throw new Error('Invalid search expression');
+        const previews = buildFolderReplacePreviews(files, content =>
+          replaceMatches(content, regex, replacement, useRegex));
+        setFolderPreviews(previews);
+        setStatusMessage(unreadable ? `Skipped ${unreadable} unreadable files.` : previews.length ? null : 'No changes to preview.');
+      })().catch(error => {
+        if (request === previewRequest.current) setStatusMessage(`Preview failed: ${error.message}`);
+      }).finally(() => setBusy(false));
+      return;
+    }
     const result = replaceAllInTabs(tabs, query, replacement, {
       caseSensitive,
       wholeWord,
@@ -319,22 +532,14 @@ const FindInTabsPanel: React.FC<FindInTabsPanelProps> = ({
     }
   };
 
-  const toggleBtnStyle = (active: boolean): React.CSSProperties => ({
-    padding: '3px 7px',
-    fontSize: '11px',
-    fontFamily: 'monospace',
-    borderRadius: '3px',
-    cursor: 'pointer',
-    border: `1px solid ${active ? colors.tabBorder : colors.tabHover}`,
-    backgroundColor: active ? colors.tabBorder : colors.tabBackground,
-    color: active ? '#fff' : colors.foreground,
-  });
+  const selectedFiles = folderPreviews.filter(preview => preview.selected);
 
   return (
     <div
       data-testid="find-in-tabs-panel"
       role="region"
-      aria-label="Find in All Open Tabs"
+      aria-label="Find and replace"
+      className="workspace-search"
       onKeyDown={e => {
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -342,148 +547,100 @@ const FindInTabsPanel: React.FC<FindInTabsPanelProps> = ({
         }
       }}
       style={{
-        display: 'flex',
-        flexDirection: 'column',
-        height: '240px',
-        minHeight: '160px',
-        maxHeight: '45vh',
+        '--accent': colors.tabBorder,
+        '--surface': colors.background,
         borderTop: `1px solid ${colors.tabHover}`,
         backgroundColor: colors.tabBackground,
         color: colors.foreground,
         flexShrink: 0,
-      }}
+      } as React.CSSProperties}
     >
       {/* Header / controls */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '8px',
-          padding: '8px 12px',
-          borderBottom: `1px solid ${colors.tabHover}`,
-          backgroundColor: colors.background,
-        }}
-      >
-        <span style={{ fontSize: '12px', fontWeight: 600, marginRight: '4px' }}>
-          Find in Open Tabs
-        </span>
+      <div className="search-controls">
+        <div className="workspace-field search-query">
+        <Search size={14} />
         <input
           data-testid="find-in-tabs-query"
           autoFocus
           value={query}
-          placeholder="Search in all open tabs…"
+          aria-label="Find"
+          placeholder={scope === 'tabs' ? 'Find in open tabs' : 'Find in folder'}
           onChange={e => {
             setQuery(e.target.value);
             if (statusMessage) setStatusMessage(null);
           }}
-          style={{
-            padding: '4px 8px',
-            fontSize: '12px',
-            minWidth: '180px',
-            color: colors.foreground,
-            backgroundColor: colors.tabBackground,
-            border: `1px solid ${colors.tabHover}`,
-            borderRadius: '4px',
-          }}
         />
-        <input
-          data-testid="find-in-tabs-replace"
-          value={replacement}
-          placeholder="Replace with…"
-          onChange={e => {
-            setReplacement(e.target.value);
-            if (statusMessage) setStatusMessage(null);
-          }}
-          style={{
-            padding: '4px 8px',
-            fontSize: '12px',
-            minWidth: '150px',
-            color: colors.foreground,
-            backgroundColor: colors.tabBackground,
-            border: `1px solid ${colors.tabHover}`,
-            borderRadius: '4px',
-          }}
-        />
-        <button
-          data-testid="find-in-tabs-case-toggle"
-          title="Match Case"
-          aria-pressed={caseSensitive}
-          onClick={() => setCaseSensitive(prev => !prev)}
-          style={toggleBtnStyle(caseSensitive)}
+        {([
+          ['case', 'Match Case', CaseSensitive, caseSensitive, setCaseSensitive],
+          ['word', 'Match Whole Word', WholeWord, wholeWord, setWholeWord],
+          ['regex', 'Use Regular Expression', Regex, useRegex, setUseRegex],
+        ] as const).map(([id, title, Icon, active, toggle]) => (
+          <button key={id} type="button" className="workspace-action" data-testid={`find-in-tabs-${id}-toggle`}
+            title={title} aria-label={title} aria-pressed={active} onClick={() => toggle(!active)}>
+            <Icon size={15} />
+          </button>
+        ))}
+        </div>
+        <div className="workspace-field search-replace">
+          <Replace size={14} />
+          <input data-testid="find-in-tabs-replace" value={replacement} aria-label="Replace with"
+            placeholder="Replace with" onChange={e => setReplacement(e.target.value)} />
+          <button type="button" className="workspace-action search-primary"
+            data-testid="find-in-tabs-replace-all-btn" disabled={replaceAllDisabled} onClick={handleReplaceAll}>
+            {scope === 'tabs' ? 'Replace all' : 'Preview changes'}
+          </button>
+        </div>
+        <select
+          data-testid="find-in-tabs-scope"
+          aria-label="Search scope"
+          value={scope}
+          onChange={e => setScope(e.target.value as 'tabs' | 'current-folder' | 'selected-folder')}
+          className="workspace-field"
         >
-          Aa
-        </button>
-        <button
-          data-testid="find-in-tabs-word-toggle"
-          title="Match Whole Word"
-          aria-pressed={wholeWord}
-          onClick={() => setWholeWord(prev => !prev)}
-          style={toggleBtnStyle(wholeWord)}
-        >
-          ab
-        </button>
-        <button
-          data-testid="find-in-tabs-regex-toggle"
-          title="Use Regular Expression"
-          aria-pressed={useRegex}
-          onClick={() => setUseRegex(prev => !prev)}
-          style={toggleBtnStyle(useRegex)}
-        >
-          .*
-        </button>
-        <button
-          data-testid="find-in-tabs-replace-all-btn"
-          disabled={replaceAllDisabled}
-          onClick={handleReplaceAll}
-          style={{
-            padding: '4px 10px',
-            fontSize: '12px',
-            borderRadius: '4px',
-            border: `1px solid ${colors.tabBorder}`,
-            backgroundColor: colors.tabBorder,
-            color: '#fff',
-            cursor: replaceAllDisabled ? 'not-allowed' : 'pointer',
-            opacity: replaceAllDisabled ? 0.5 : 1,
-          }}
-        >
-          Replace All in Tabs
-        </button>
-
+          <option value="tabs">Open tabs</option>
+          <option value="current-folder">Current folder</option>
+          {selectedFolderPath && <option value="selected-folder">Selected folder</option>}
+        </select>
+        <button type="button" className="workspace-action search-close" data-testid="find-in-tabs-close-btn"
+          title="Close (Esc)" aria-label="Close find and replace" onClick={onClose}><X size={16} /></button>
+      </div>
+      {scope !== 'tabs' && (
+        <div className="search-filters">
+          <label className="workspace-field">Include
+            <input data-testid="find-in-tabs-include" value={includeGlobs} placeholder="*.ts, *.md"
+              onChange={e => setIncludeGlobs(e.target.value)} />
+          </label>
+          <label className="workspace-field">Exclude
+            <input data-testid="find-in-tabs-exclude" value={excludeGlobs} placeholder="dist/**"
+              onChange={e => setExcludeGlobs(e.target.value)} />
+          </label>
+        </div>
+      )}
+      <div className="search-summary">
+        {scope !== 'tabs' && folder && <span title={folder}>{folder}</span>}
         <span
           data-testid="find-in-tabs-summary"
-          style={{ fontSize: '11px', opacity: 0.75, marginLeft: 'auto' }}
+          role="status"
         >
-          {error
-            ? `Invalid regex: ${error}`
+          {effectiveError
+            ? `Invalid regex: ${effectiveError}`
             : searchQuery
-            ? truncated
+            ? scope === 'tabs' && truncated
               ? `${MAX_FIND_IN_TABS_RESULTS}+ matches (showing the first ${MAX_FIND_IN_TABS_RESULTS})`
-              : `${matches.length} match${matches.length === 1 ? '' : 'es'} in ${matchesByTab.size} tab${matchesByTab.size === 1 ? '' : 's'}`
-            : statusMessage ?? `Searching ${tabs.length} open tab${tabs.length === 1 ? '' : 's'}`}
+              : scope === 'tabs'
+                ? `${effectiveMatches.length} match${effectiveMatches.length === 1 ? '' : 'es'} in ${matchesByTab.size} tab${matchesByTab.size === 1 ? '' : 's'}`
+                : folderStatus ?? `${effectiveMatches.length} folder match${effectiveMatches.length === 1 ? '' : 'es'}`
+            : scope === 'tabs'
+              ? statusMessage ?? `Searching ${tabs.length} open tab${tabs.length === 1 ? '' : 's'}`
+              : folderStatus ?? 'Choose a folder scope and enter a search.'}
         </span>
 
-        <button
-          data-testid="find-in-tabs-close-btn"
-          aria-label="Close Find in Open Tabs"
-          onClick={onClose}
-          style={{
-            padding: '2px 8px',
-            fontSize: '12px',
-            borderRadius: '4px',
-            border: `1px solid ${colors.tabHover}`,
-            backgroundColor: 'transparent',
-            color: colors.foreground,
-            cursor: 'pointer',
-          }}
-        >
-          ✕
-        </button>
       </div>
 
       {/* Results list */}
       <div
         data-testid="find-in-tabs-results"
+        className="search-results"
         style={{
           flexGrow: 1,
           overflowY: 'auto',
@@ -491,6 +648,56 @@ const FindInTabsPanel: React.FC<FindInTabsPanelProps> = ({
           fontSize: '12px',
         }}
       >
+        {folderPreviews.length > 0 && (
+          <div data-testid="folder-replace-preview">
+            <div className="preview-header">
+              <strong>{selectedFiles.length} of {folderPreviews.length} files selected</strong>
+              <button
+                type="button"
+                data-testid="folder-replace-confirm"
+                onClick={async () => {
+                  if (!onReplaceInFolder) return;
+                  setBusy(true);
+                  setFolderPreviews([]);
+                  setStatusMessage('Replacing…');
+                  try {
+                    setStatusMessage(await onReplaceInFolder(selectedFiles));
+                    setRefresh(n => n + 1);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                disabled={busy || !selectedFiles.length}
+                className="workspace-action search-primary"
+              >
+                Replace Selected
+              </button>
+              <button
+                type="button"
+                data-testid="folder-replace-cancel"
+                onClick={() => setFolderPreviews([])}
+                className="workspace-action"
+              >
+                Cancel
+              </button>
+            </div>
+            {folderPreviews.map(preview => (
+              <label key={preview.filePath} className="preview-file" title={preview.filePath}>
+                <input
+                  type="checkbox"
+                  checked={preview.selected}
+                  disabled={!!preview.skipReason}
+                  onChange={e => setFolderPreviews(prev => prev.map(item =>
+                    item.filePath === preview.filePath ? { ...item, selected: e.target.checked } : item
+                  ))}
+                />
+                <span>{preview.filePath}</span>
+                <small>{preview.skipReason ?? `${preview.replacements} replacement${preview.replacements === 1 ? '' : 's'}`}</small>
+                {!preview.skipReason && <code><del>{preview.before}</del><ins>{preview.after}</ins></code>}
+              </label>
+            ))}
+          </div>
+        )}
         {statusMessage && (
           <div
             data-testid="find-in-tabs-status"
@@ -499,60 +706,40 @@ const FindInTabsPanel: React.FC<FindInTabsPanelProps> = ({
             {statusMessage}
           </div>
         )}
-        {!searchQuery && !statusMessage && (
-          <div style={{ opacity: 0.6, padding: '8px 0' }}>
-            Type a search query above to find matches across all open tabs.
+        {!searchQuery && !statusMessage && !folderStatus && (
+          <div className="search-hint">
+            <Search size={16} />{scope === 'tabs' ? 'Find text across open tabs' : 'Find text in this folder'}
           </div>
         )}
-        {searchQuery && !error && matches.length === 0 && (
-          <div data-testid="find-in-tabs-empty" style={{ opacity: 0.6, padding: '8px 0' }}>
+        {scope === 'tabs' && searchQuery && !effectiveError && effectiveMatches.length === 0 && (
+          <div data-testid="find-in-tabs-empty" className="search-hint">
             No matches found across open tabs.
           </div>
         )}
-        {Array.from(matchesByTab.entries()).map(([tabId, group]) => (
-          <div key={tabId} style={{ marginBottom: '8px' }} data-testid={`find-in-tabs-group-${tabId}`}>
-            <div style={{ fontWeight: 600, marginBottom: '2px', opacity: 0.9 }}>
-              {group.tabTitle}{' '}
-              <span style={{ opacity: 0.6, fontWeight: 400 }}>
-                ({group.items.length})
-              </span>
-            </div>
+        {!folderPreviews.length && Array.from(matchesByTab.entries()).map(([tabId, group]) => (
+          <details open key={tabId} className="search-group" data-testid={`find-in-tabs-group-${tabId}`}>
+            <summary title={group.filePath ?? group.tabTitle}>
+              <ChevronRight size={14} /><FileText size={14} />
+              <strong>{group.tabTitle}</strong><small>{group.items.length}</small>
+              <span>{group.filePath?.slice(0, -group.tabTitle.length)}</span>
+            </summary>
             {group.items.map((item, idx) => (
-              <div
+              <button type="button" className="search-hit"
                 key={`${item.lineNumber}:${item.column}:${idx}`}
                 data-testid={`find-in-tabs-match-${tabId}-${idx}`}
-                onClick={() => onSelectMatch(item)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'baseline',
-                  gap: '8px',
-                  padding: '3px 8px',
-                  borderRadius: '4px',
-                  cursor: 'pointer',
-                  fontFamily: 'monospace',
+                onClick={async () => {
+                  const error = await onSelectMatch(item);
+                  if (error) setStatusMessage(error);
                 }}
-                onMouseEnter={e => {
-                  (e.currentTarget as HTMLDivElement).style.backgroundColor = colors.tabHover;
-                }}
-                onMouseLeave={e => {
-                  (e.currentTarget as HTMLDivElement).style.backgroundColor = 'transparent';
-                }}
+                title={item.lineText}
               >
                 <span style={{ opacity: 0.6, minWidth: '56px', flexShrink: 0 }}>
                   {item.lineNumber}:{item.column}
                 </span>
-                <span
-                  style={{
-                    whiteSpace: 'pre',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {item.lineText}
-                </span>
-              </div>
+                <span>{item.column > 33 && '…'}{item.lineText.slice(Math.max(0, item.column - 33), item.column - 1)}<mark>{item.matchText}</mark>{item.lineText.slice(item.column - 1 + item.matchLength)}</span>
+              </button>
             ))}
-          </div>
+          </details>
         ))}
         {truncated && (
           <div data-testid="find-in-tabs-truncated" style={{ opacity: 0.7, padding: '4px 0' }}>

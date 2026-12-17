@@ -42,10 +42,27 @@ AwapiEditor is designed around a simple philosophy: **deliver the speed, reliabi
 - **Open, Multi-File Open & Save:** Native Open (`Cmd/Ctrl+O`, supporting multi-file selection; files that can't be read are skipped and listed in an error dialog), Save (`Cmd/Ctrl+S`), Save As (`Cmd/Ctrl+Shift+S`), and Save All (`Cmd/Ctrl+Shift+Alt+S`). Open File and Open Folder share a remembered starting directory (falling back to the system default if deleted), while Save As remembers untitled save locations separately and prefers an existing document's own path.
 - **Open Recent Files & Folders:** `File -> Open Recent` submenu tracking the 10 most recently opened/saved files and a separate list of the 10 most recently opened folders (newest first, with automatic pruning of unavailable entries and independent `Clear Recent Files` and `Clear Recent Folders` actions that leave favorite folders untouched).
 - **Quick Open (`Cmd/Ctrl+Shift+E`):** Fuzzy-match across open tabs, recent files, files in the current Explorer folder, favorite folders, and recent folders from `File -> Quick Open…`. Shows shortest distinguishing paths for duplicate filenames, deduplicates entries across sources, supports full keyboard navigation (`↑`/`↓`/`PageUp`/`PageDown`/`Home`/`End`/`Enter`), cancels stale folder scans, and restores focus on `Escape` without overriding Print (`Cmd/Ctrl+P`) or Monaco commands.
+- **Find in Folders:** Search open tabs or the current/selected Explorer folder with case, whole-word, and regex options plus include/exclude globs. Folder scans skip binary files and ignored directories, avoid symlink loops, tolerate unreadable files, cancel stale scans, and use live open-tab buffers.
+- **Folder Replace Preview:** Choose **Preview changes** to see the first changed line and replacement count for each file. Deselect files before choosing **Replace Selected**, or cancel without writing. The panel reports successful, skipped, and failed writes. Locked or unsaved buffers and externally changed files are skipped.
+- **Explorer Filter:** Filter by filename while retaining matching ancestor folders. The filter shows a match count. Press Escape or use the clear button to restore the previous expansion state and scroll position.
+- **Large text files:** The editor checks disk size before loading. From 20 MB to below 50 MB, files open as editable plain text without full-document metrics, rich previews, minimap or wrapping. At 50 MB and above, files open in a **read-only** viewer. Use the arrow controls for the previous/next page or jump straight to the first/last lines. `Cmd/Ctrl+F` focuses a case-sensitive literal search across pages. Use **Next** to continue or **Cancel** to stop. Paged files are excluded from bulk search and replace, duplication, Save and Save As. If the file changes on disk, close and reopen it. Thresholds use decimal bytes; see [large-file measurements](performance-baseline.md#large-file-mode-verification-031).
 - **External File Change Detection:** Watches open files on disk, in the main window and in pop-out windows. Clean tabs reload automatically when the file changes. Tabs with unsaved changes ask before reloading. If the file is deleted, the tab is marked unsaved. A reload keeps the tab's encoding unless the file on disk no longer fits it (for example, a BOM was added), and then the tab switches to the new encoding.
 - **Drag & Drop:** Drag one or more files from the OS file manager directly into the window to open them in tabs.
 - **OS "Open With", Windows Explorer Context Menu & CLI Support:** Open files or folders passed via command-line arguments, macOS Finder / Windows Explorer "Open With", or the **Edit with AwapiEditor** Windows Explorer right-click menu on files and folders (registered automatically by the Windows installer, removed on uninstall, and toggleable anytime in **Preferences**), routing to the existing window via single-instance lock.
 - **Print & Print Preview:** Native printing (`Cmd/Ctrl+P`) and HTML Print Preview (`Cmd/Ctrl+Shift+P`).
+
+### Explorer and Source Control
+- **File Explorer:** Open folders, expand nested directories, browse favorites and recent folders, create files and folders, rename or delete entries, reveal files in the operating system, and open files or integrated/external terminals from project paths.
+- **Git State:** Repository status is reflected in the Explorer and watched for working-tree changes.
+- **Source Control Panel:** View branch and upstream state plus staged, unstaged, conflicted, and untracked changes. Open diffs, stage or revert changes, inspect commit history and details, switch branches, and run commit, pull, push, and related Git actions.
+
+### Previews and Special Views
+- **Markdown and HTML Preview:** Open embedded or popup previews for Markdown and HTML tabs. Markdown supports live rendering and Mermaid fences; preview windows can keep their own scroll position.
+- **CSV and TSV Grid:** Edit delimited files in a spreadsheet-style grid or switch to the raw text editor. Grid actions include cell editing, undo/redo, row and column operations, sorting, and read-only protection.
+- **JSON Tree and Operations:** Text shows only the editor. Tree shows a full-width interactive tree. Split shows both side by side, initially 50/50. Drag the divider or focus it and use the arrow keys to resize. In Split, select a row to highlight its source or move the editor cursor to reveal the matching row. Search reveals matching keys and values inside collapsed branches; Escape restores the tree. Copy a selected key, value, JSON, or JSON path from the footer. Format, minify, validate, recursive key sort, and string escape/unescape operations preserve array order, duplicate keys, and large-number text where possible.
+- **Image Viewer:** Raster images display with fit/manual zoom; SVG files can switch between rendered image and XML code views. The status bar reports image format and dimensions where available.
+- **Diagram Preview:** Mermaid source can render into a separate diagram preview and support source/result navigation.
+- **Read-only Comparison:** Git diffs and clipboard comparisons use a read-only Monaco diff viewer with side-by-side or inline layouts.
 
 ### Editing & View Controls
 - **Monaco Editor Engine:** Syntax highlighting, minimap, bracket matching, multi-cursor editing, and Command Palette (`F1`).
@@ -58,6 +75,7 @@ AwapiEditor is designed around a simple philosophy: **deliver the speed, reliabi
 - **Line Ending Control (`LF` / `CRLF`):** Auto-detects line endings when opening files, normalizes in memory, and lets you switch between Unix (`LF`) and Windows (`CRLF`) per tab from the status bar.
 - **Find, Replace & Format:** Built-in Find (`Cmd/Ctrl+F`), Replace (`Cmd/Ctrl+H`), **Find in All Open Tabs** (`Cmd/Ctrl+Shift+F`, with multi-tab search & replace and a clickable results panel), and Format Document (`Shift+Alt+F`).
 - **Go to Line (`Ctrl+G`):** Jump directly to any line (or `line:column`) from the `Edit` menu, shortcut, or by clicking `Ln X, Col Y` in the status bar. Uses the Control key on every platform (matching Monaco), so `Cmd+G` remains *Find Next* on macOS.
+- **Insert UUID (`Edit -> Insert UUID`):** Insert a random UUID v4 at the cursor or replace the selected text. Undo once to restore the previous text. Read-only documents are unchanged.
 - **Line & Text Operations (`Edit -> Line & Text Operations`):** Sort lines ascending/descending, remove duplicate lines, remove empty lines, trim trailing whitespace, and convert selection/document to `UPPERCASE` or `lowercase`. The document's final newline stays at the end.
 - **Word Wrap & Whitespace/EOL Toggles:** Quick toolbar and `View` menu toggles for Word Wrap and Show Whitespace & EOL (`¶`), persisted globally across windows.
 - **Editor Preferences (`Preferences -> Editor`):** Configure font family (detected monospace fonts or custom CSS font stack), font size (`8–40 px`), tab width (`1–16`), indentation style (Spaces vs Tabs), word wrap, minimap, line numbers (`On`, `Off`, `Relative`), and whitespace rendering (`None`, `Boundary`, `Selection`, `Trailing`, `All`), with inline validation, **Reset to Defaults**, and live updates across normal, split, diff, and pop-out editors.
@@ -65,6 +83,7 @@ AwapiEditor is designed around a simple philosophy: **deliver the speed, reliabi
 - **Getting Started & Quick Guide:** Built-in `Help -> Getting Started & Help…` modal (and `?` button in the top-right toolbar) with a high-level overview of opening files, drag & drop, the `awed` CLI command, tabs, split/diff views, CSV grid editing, and terminals.
 - **Keyboard Shortcuts Reference (`Shift+F1`):** Built-in `Help -> Keyboard Shortcuts…` cheat-sheet modal plus hover tooltips on tab controls. (`Cmd/Ctrl+/` is left to Monaco's *Toggle Line Comment*.)
 - **Live Status Bar Metrics:** Displays cursor position (`Ln`, `Col`), selection summary (`Sel lines, chars`), total character count (`Chars`), line ending, and language, plus a terminal button that toggles the [integrated terminal](#terminal).
+- **Word Count and File Size:** Displays Unicode-aware word and character counts plus encoded buffer size. For dirty disk-backed files, the status bar distinguishes unsaved content bytes from on-disk bytes.
 - **Themes:** Global Dark and Light themes (synced with the native OS title bar) configurable in **Preferences** (`Cmd/Ctrl+,`).
 - **Update Notifier:** Checks GitHub Releases on startup (and manually via `Help -> Check for Updates…`) and notifies when a newer version is available.
 
@@ -72,13 +91,4 @@ AwapiEditor is designed around a simple philosophy: **deliver the speed, reliabi
 
 ## 🗺️ Planned Features (Core Roadmap)
 
-Focused on the most-used everyday workflows from Notepad++ while keeping the UI clean and fast:
-
-### 1. File & Tab Workflow — ✅ Completed
-All Phase 1 items (**Close/Reopen Tab**, **Open Recent Files**, **External File Change Detection**, **Save All**, **Tab Path Utilities**, and **Multi-File Open Dialog**) have been implemented and moved to [Current Features](#-current-features) above.
-
-### 2. Search, Navigation & Text Manipulation — ✅ Completed
-All Phase 2 items (**Find in All Open Tabs**, **Go to Line (`Ctrl+G`)**, **Show Whitespace & EOL Toggle**, and **Line & Text Operations**) have been implemented and moved to [Current Features](#-current-features) above.
-
-### 3. View & Encoding — ✅ Completed
-All Phase 3 items (**Always on Top (`View -> Always on Top`)**, **Side-by-Side Split / Diff View**, and **Character Encoding Support**) have been implemented and moved to [Current Features](#-current-features) above.
+Implementation status and acceptance criteria are maintained in [v0.6.0-todo.md](v0.6.0-todo.md). This page documents capabilities and workflows without duplicating completion status.

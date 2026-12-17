@@ -7,6 +7,10 @@ const watchListeners = new Map<string, (eventType: string) => void>();
 
 vi.mock('fs', () => ({
   existsSync: (p: string) => files.has(p),
+  statSync: (p: string) => ({ size: files.get(p)?.length ?? 0, isFile: () => true, mtimeMs: 1 }),
+  openSync: () => 1,
+  readSync: (_fd: number, buffer: Buffer) => buffer.fill(65).length,
+  closeSync: vi.fn(),
   readFileSync: (p: string) => {
     const val = files.get(p);
     if (val === undefined) throw new Error(`ENOENT: ${p}`);
@@ -49,6 +53,15 @@ describe('fileWatcher', () => {
     vi.useRealTimers();
   });
 
+  it('switches to metadata instead of reloading a file that grew beyond the page threshold', () => {
+    files.set('/tmp/log', 'a'.repeat(50_000_000));
+    const onFileChanged = vi.fn();
+    handleDiskEvent('/tmp/log', { onFileChanged, onFileDeleted: vi.fn() });
+    expect(onFileChanged).toHaveBeenCalledWith(expect.objectContaining({
+      content: '', paged: { size: 50_000_000, mtimeMs: 1, encoding: 'utf-8' },
+    }));
+  });
+
   it('tracks and expires self-saved file suppression', () => {
     markSelfSaved('/tmp/a.txt', 1000);
     expect(isSelfSaved('/tmp/a.txt', 1500)).toBe(true);
@@ -66,6 +79,7 @@ describe('fileWatcher', () => {
     expect(onFileChanged).toHaveBeenCalledWith({
       filePath: '/tmp/win.txt',
       content: 'line1\nline2\n',
+      byteSize: 14,
       eol: 'CRLF',
       encoding: 'utf-8',
     });
@@ -114,6 +128,7 @@ describe('fileWatcher', () => {
       handleDiskEvent('/tmp/bom.txt', { onFileChanged, onFileDeleted: vi.fn() });
       expect(onFileChanged).toHaveBeenCalledWith({
         filePath: '/tmp/bom.txt',
+        byteSize: 5,
         content: 'hi',
         eol: 'LF',
         encoding: 'utf-8-bom',
@@ -131,6 +146,7 @@ describe('fileWatcher', () => {
       vi.advanceTimersByTime(100);
       expect(callbacks.onFileChanged).toHaveBeenLastCalledWith({
         filePath: '/tmp/latin.txt',
+        byteSize: 11,
         content: 'still ascii',
         eol: 'LF',
         encoding: 'iso-8859-1',
@@ -156,6 +172,7 @@ describe('fileWatcher', () => {
       vi.advanceTimersByTime(100);
       expect(callbacks.onFileChanged).toHaveBeenLastCalledWith({
         filePath: '/tmp/conv.txt',
+        byteSize: 6,
         content: 'hi',
         eol: 'LF',
         encoding: 'utf-16le',
@@ -182,13 +199,13 @@ describe('fileWatcher', () => {
       expect(closedWatchers).toContain('/tmp/atomic.txt');
       expect(watchCallsFor('/tmp/atomic.txt')).toBe(2);
       expect(getWatchedFilePaths()).toEqual(['/tmp/atomic.txt']);
-      expect(callbacks.onFileChanged).toHaveBeenLastCalledWith({ filePath: '/tmp/atomic.txt', content: 'v2', eol: 'LF', encoding: 'utf-8' });
+      expect(callbacks.onFileChanged).toHaveBeenLastCalledWith({ filePath: '/tmp/atomic.txt', content: 'v2', byteSize: 2, eol: 'LF', encoding: 'utf-8' });
 
       // The new watcher keeps reporting changes.
       files.set('/tmp/atomic.txt', 'v3');
       watchListeners.get('/tmp/atomic.txt')!('change');
       vi.advanceTimersByTime(100);
-      expect(callbacks.onFileChanged).toHaveBeenLastCalledWith({ filePath: '/tmp/atomic.txt', content: 'v3', eol: 'LF', encoding: 'utf-8' });
+      expect(callbacks.onFileChanged).toHaveBeenLastCalledWith({ filePath: '/tmp/atomic.txt', content: 'v3', byteSize: 2, eol: 'LF', encoding: 'utf-8' });
       expect(watchCallsFor('/tmp/atomic.txt')).toBe(2);
       expect(callbacks.onFileDeleted).not.toHaveBeenCalled();
     });
@@ -207,7 +224,7 @@ describe('fileWatcher', () => {
       files.set('/tmp/slow.txt', 'v2');
       vi.advanceTimersByTime(RENAME_RECHECK_MS);
       expect(callbacks.onFileDeleted).not.toHaveBeenCalled();
-      expect(callbacks.onFileChanged).toHaveBeenCalledWith({ filePath: '/tmp/slow.txt', content: 'v2', eol: 'LF', encoding: 'utf-8' });
+      expect(callbacks.onFileChanged).toHaveBeenCalledWith({ filePath: '/tmp/slow.txt', content: 'v2', byteSize: 2, eol: 'LF', encoding: 'utf-8' });
       expect(getWatchedFilePaths()).toEqual(['/tmp/slow.txt']);
     });
 

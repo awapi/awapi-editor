@@ -13,14 +13,22 @@ describe('duplicateTab helpers', () => {
       expect(canDuplicateTab({ title: 'icon.svg', filePath: '/assets/icon.svg' })).toBe(true);
     });
 
-    it('disallows null/undefined, gitDiff tabs, and raster image tabs', () => {
+    it('disallows null/undefined, diff tabs, and raster image tabs', () => {
       expect(canDuplicateTab(null)).toBe(false);
       expect(canDuplicateTab(undefined)).toBe(false);
+      expect(canDuplicateTab({ title: 'large.txt', filePath: '/large.txt', paged: {} })).toBe(false);
       expect(
         canDuplicateTab({
           title: 'app.ts (Working Tree)',
           filePath: null,
           gitDiff: { repoRoot: '/repo', path: 'app.ts' },
+        }),
+      ).toBe(false);
+      expect(
+        canDuplicateTab({
+          title: 'Clipboard vs notes.txt',
+          filePath: null,
+          clipboardDiff: { original: 'a', modified: 'b' },
         }),
       ).toBe(false);
       expect(canDuplicateTab({ title: 'photo.png', filePath: '/img/photo.png' })).toBe(false);

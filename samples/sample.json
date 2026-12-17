@@ -1,0 +1,150 @@
+{
+  "project": {
+    "name": "Awapi Editor",
+    "version": "0.6.0",
+    "active": true,
+    "description": "A cross-platform text editor with JSON, CSV, Git, and preview tools.",
+    "tags": [
+      "electron",
+      "react",
+      "typescript",
+      "monaco",
+      "json"
+    ]
+  },
+  "owner": {
+    "id": 1001,
+    "displayName": "Omer Yesil",
+    "email": "developer@example.com",
+    "verified": true,
+    "roles": [
+      "maintainer",
+      "developer"
+    ],
+    "preferences": {
+      "theme": "dark",
+      "fontFamily": "JetBrains Mono",
+      "fontSize": 14,
+      "tabSize": 2,
+      "wordWrap": true,
+      "minimap": false
+    }
+  },
+  "metrics": {
+    "downloads": 9007199254740993,
+    "rating": 4.875,
+    "coverage": 98.25,
+    "openIssues": 7,
+    "repositorySizeBytes": 184320000,
+    "nullableField": null,
+    "experimental": false
+  },
+  "features": [
+    {
+      "id": "json-tree",
+      "name": "JSON Tree",
+      "enabled": true,
+      "supportedViews": ["text", "tree", "split"],
+      "operations": {
+        "format": true,
+        "minify": true,
+        "sortKeys": true,
+        "escapeString": true,
+        "unescapeString": true
+      }
+    },
+    {
+      "id": "csv-grid",
+      "name": "CSV Grid",
+      "enabled": true,
+      "columns": [
+        {
+          "name": "name",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "age",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "name": "score",
+          "type": "number",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "git-source-control",
+      "name": "Git Source Control",
+      "enabled": true,
+      "actions": [
+        "diff",
+        "commit",
+        "stage",
+        "unstage",
+        "revert",
+        "pull",
+        "push"
+      ],
+      "limits": null
+    }
+  ],
+  "team": [
+    {
+      "name": "Ada",
+      "location": "Istanbul",
+      "skills": ["TypeScript", "Electron", "React"],
+      "availability": {
+        "remote": true,
+        "hoursPerWeek": 32
+      }
+    },
+    {
+      "name": "Wei",
+      "location": "Taipei",
+      "skills": ["Node.js", "Testing", "Git"],
+      "availability": {
+        "remote": true,
+        "hoursPerWeek": 40
+      }
+    }
+  ],
+  "coordinates": [
+    [41.0082, 28.9784],
+    [25.0330, 121.5654],
+    [40.7128, -74.0060]
+  ],
+  "build": {
+    "platforms": ["macOS", "Windows", "Linux"],
+    "targets": {
+      "macOS": {
+        "format": "dmg",
+        "architectures": ["arm64", "x64"],
+        "signed": false
+      },
+      "Windows": {
+        "format": "exe",
+        "architectures": ["x64"],
+        "signed": false
+      },
+      "Linux": {
+        "formats": ["AppImage", "deb"],
+        "architectures": ["x64", "arm64"],
+        "signed": false
+      }
+    }
+  },
+  "unicode": {
+    "greeting": "Merhaba!",
+    "symbols": ["🚀", "✓", "東京", "عربي"],
+    "escapedText": "Line one\\nLine two\\tTabbed"
+  },
+  "metadata": {
+    "createdAt": "2026-12-16T20:41:34.876-05:00",
+    "updatedAt": null,
+    "releaseChannel": "stable",
+    "checksum": "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8"
+  }
+}

@@ -23,11 +23,13 @@ import type {
   GitStatusResult,
 } from '../shared/git';
 import type { GitDialogRequest, GitDialogResult } from '../shared/gitDialog';
+import type { FilePage, PagedFile } from '../shared/largeFile';
 
 export type { EncodingKind };
 
 /** A file read from disk, with content normalized to LF line endings. */
 export interface OpenedFile {
+  paged?: PagedFile;
   filePath: string;
   content: string;
   eol: 'LF' | 'CRLF';
@@ -40,6 +42,8 @@ declare global {
     electronAPI: {
       /** Resolves with every file that could be read, or null if canceled / none could be read. */
       openFileDialog: () => Promise<OpenedFile[] | null>;
+      /** Reads one bounded page of an unchanged large file. */
+      readLargePage: (filePath: string, file: PagedFile, index: number) => Promise<FilePage>;
       saveFileDialog: (
         filePath: string | null,
         content: string,
@@ -277,6 +281,7 @@ declare global {
       onToggleTerminal: (callback: () => void) => void;
       onNewTerminal: (callback: () => void) => void;
       onToggleDiffView: (callback: () => void) => void;
+      onCompareWithClipboard: (callback: () => void) => () => void;
       getAlwaysOnTop: () => Promise<boolean>;
       setAlwaysOnTop: (flag: boolean) => Promise<boolean>;
       toggleAlwaysOnTop: () => Promise<boolean>;
@@ -305,6 +310,8 @@ declare global {
 
       onPopoutActiveTab: (callback: () => void) => void;
       popoutTab: (tabData: {
+        paged?: PagedFile;
+        byteSize?: number;
         id: string;
         title: string;
         filePath: string | null;
@@ -316,6 +323,8 @@ declare global {
         readOnly?: boolean;
       }) => Promise<void>;
       getPopoutData: () => Promise<{
+        paged?: PagedFile;
+        byteSize?: number;
         id: string;
         title: string;
         filePath: string | null;
@@ -327,6 +336,8 @@ declare global {
         readOnly?: boolean;
       } | null>;
       moveToMain: (tabData: {
+        paged?: PagedFile;
+        byteSize?: number;
         id: string;
         title: string;
         filePath: string | null;
@@ -339,6 +350,8 @@ declare global {
       }) => Promise<void>;
       onMoveToMain: (callback: () => void) => void;
       onAddTab: (callback: (tabData: {
+        paged?: PagedFile;
+        byteSize?: number;
         id: string;
         title: string;
         filePath: string | null;

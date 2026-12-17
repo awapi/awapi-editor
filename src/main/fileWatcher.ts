@@ -1,10 +1,14 @@
 import * as fs from 'fs';
+import { inspectPagedFile } from './largeFile';
+import type { PagedFile } from '../shared/largeFile';
 import { type EncodingKind, decodeRawFileInput } from './encoding';
 import { isRasterImagePath } from '../shared/images';
 
 export type EolKind = 'LF' | 'CRLF';
 
 export interface ExternalFileChangePayload {
+  paged?: PagedFile;
+  byteSize?: number;
   filePath: string;
   content: string;
   eol: EolKind;
@@ -92,6 +96,11 @@ export function handleDiskEvent(filePath: string, callbacks: FileWatcherCallback
       });
       return;
     }
+    const paged = inspectPagedFile(filePath);
+    if (paged) {
+      callbacks.onFileChanged(paged);
+      return;
+    }
     const raw = fs.readFileSync(filePath);
     const { content: decodedContent, encoding } = decodeRawFileInput(
       raw,
@@ -100,7 +109,7 @@ export function handleDiskEvent(filePath: string, callbacks: FileWatcherCallback
     );
     const eol = detectEol(decodedContent);
     const content = normalizeToLF(decodedContent);
-    callbacks.onFileChanged({ filePath, content, eol, encoding });
+    callbacks.onFileChanged({ filePath, content, eol, encoding, byteSize: raw.byteLength });
   } catch {
     // Ignore transient read errors while another process is mid-write
   }

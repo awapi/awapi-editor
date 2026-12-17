@@ -21,6 +21,8 @@ protocol.registerSchemesAsPrivileged([
 import { basename, dirname, isAbsolute, join, relative } from 'path';
 import { pathToFileURL } from 'url';
 import * as fs from 'fs';
+import { inspectPagedFile, readLargePage } from './largeFile';
+import type { PagedFile } from '../shared/largeFile';
 import { spawn, execFile } from 'child_process';
 import { checkForUpdates } from './updater';
 import { getGitStatusCoalesced, syncGitRepoWatch, resetGitState, type GitDeps } from './git';
@@ -571,6 +573,8 @@ function readTargetFileForTab(fp: string, explicitEncoding?: EncodingKind) {
       byteSize: stat.size,
     };
   }
+  const paged = inspectPagedFile(fp, explicitEncoding);
+  if (paged) return paged;
   const raw = fs.readFileSync(fp);
   const decoded = decodeRawFileInput(raw, explicitEncoding);
   const eol = detectEol(decoded.content);
@@ -585,6 +589,10 @@ function readTargetFileForTab(fp: string, explicitEncoding?: EncodingKind) {
 }
 
 // IPC Handlers
+// Return a bounded page only; a paged tab never holds editable document text.
+ipcMain.handle('file:readLargePage', (_event, filePath: string, file: PagedFile, index: number) =>
+  readLargePage(filePath, file, index));
+
 ipcMain.handle('dialog:openFile', async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
   if (!win) return null;
@@ -1465,6 +1473,8 @@ ipcMain.handle('file:rename', async (_event, oldPath: string, newName: string) =
 
 // ── Pop-out window ────────────────────────────────────────────────────────────
 interface PopoutTabData {
+  paged?: PagedFile;
+  byteSize?: number;
   id: string;
   title: string;
   filePath: string | null;
@@ -1566,6 +1576,7 @@ function buildPopoutMenu(win: Electron.BrowserWindow): Electron.Menu {
         { label: 'Replace…',        accelerator: 'CmdOrCtrl+H',   click: () => send('menu:replace') },
         { label: 'Go to Line…',     accelerator: GO_TO_LINE_ACCELERATOR, click: () => send('menu:goToLine') },
         { type: 'separator' as const },
+        { label: 'Insert UUID', click: () => wc.send('menu:textOperation', 'insertUUID') },
         {
           label: 'Line & Text Operations',
           submenu: [
@@ -2329,11 +2340,14 @@ function rebuildAppMenu(): void {
         { role: 'copy' },
         { role: 'paste' },
         { type: 'separator' },
+        { label: 'Compare with Clipboard', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:compareClipboard') },
+        { type: 'separator' },
         { label: 'Find...', accelerator: 'CmdOrCtrl+F', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:find') },
         { label: 'Replace...', accelerator: 'CmdOrCtrl+H', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:replace') },
         { label: 'Find in All Open Tabs...', accelerator: 'CmdOrCtrl+Shift+F', click: () => mainWindow?.webContents.send('menu:findInTabs') },
         { label: 'Go to Line...', accelerator: GO_TO_LINE_ACCELERATOR, click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:goToLine') },
         { type: 'separator' },
+        { label: 'Insert UUID', click: (_item, win) => (asBrowserWindow(win) ?? mainWindow)?.webContents.send('menu:textOperation', 'insertUUID') },
         {
           label: 'Line & Text Operations',
           submenu: [

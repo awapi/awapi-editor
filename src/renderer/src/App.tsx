@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import Editor, * as MonacoReact from '@monaco-editor/react';
-import { Lock, SquareTerminal, X } from 'lucide-react';
+import { AlignLeft, Braces, Clipboard, Columns2, ListTree, Lock, LockOpen, Minimize2, Quote, RemoveFormatting, ArrowDownAZ, SquareTerminal, X } from 'lucide-react';
+import './WorkspaceTools.css';
 import { useTheme } from './theme/ThemeContext';
 import { useSessionPersistence, loadSession, SessionTab } from './useSessionPersistence';
 import LanguageSelector from './LanguageSelector';
@@ -21,6 +22,7 @@ import {
   ENCODING_LABEL,
   countUnrepresentableCharacters,
   toEncodableContent,
+  encodeString,
 } from '../../shared/encodings';
 import { inferLanguageFromFilename } from './languages';
 import { buildDuplicateTab, canDuplicateTab } from './duplicateTab';
@@ -65,6 +67,18 @@ import GitDiffView from './GitDiffView';
 import { openGitDiffTab } from './gitDiffTabs';
 import type { GitTarget } from './gitMenu';
 import { clearPreviewScroll } from './usePreviewScrollRestore';
+import JsonView, { type JsonViewMode } from './JsonView';
+import LargeFileView from './LargeFileView';
+import { REDUCED_FILE_BYTES, type PagedFile } from '../../shared/largeFile';
+import type { OpenedFile } from '../../preload/globals';
+import {
+  countUnicodeCharacters,
+  countWords,
+  formatStatusFileSize,
+  getEncodedTextByteSize,
+} from '../../shared/statusMetrics';
+import type { FolderReplacePreview } from '../../shared/folderSearch';
+import { formatJson, minifyJson, sortJsonKeys, escapeJsonString, unescapeJsonString, type JsonNode } from '../../shared/jsonTools';
 import {
   DEFAULT_EXPLORER_WIDTH,
   DEFAULT_SPLIT_RATIO,
@@ -108,10 +122,13 @@ interface Tab {
   themeOverride?: 'light' | 'dark';
   /** For CSV/TSV tabs: whether to render the spreadsheet grid ('grid', default) or raw text ('text'). */
   csvViewMode?: 'grid' | 'text';
+  /** JSON tabs: text, tree, or split view. */
+  jsonViewMode?: JsonViewMode;
   /** For SVG tabs: whether to render the image viewer ('preview', default) or XML code editor ('code'). */
   imageViewMode?: 'preview' | 'code';
   /** Optional file size in bytes as reported when opened from disk. */
   byteSize?: number;
+  paged?: PagedFile;
   /** Incremented when the file is updated on disk so image views reload fresh. */
   reloadToken?: number;
   /** True when opened via a single-click in the File Explorer (italic title; replaced by the next single-clicked file until pinned). */
@@ -120,6 +137,14 @@ interface Tab {
   readOnly?: boolean;
   /** When set, the tab is a read-only Git diff of this target (opened from Source Control), not a document. */
   gitDiff?: GitTarget;
+  /** A transient, read-only diff opened from clipboard text. Never persisted in session history. */
+  clipboardDiff?: {
+    original: string;
+    modified: string;
+    originalLabel: string;
+    modifiedLabel: string;
+    language: string;
+  };
   /** Per-document cursor and scroll reading position. */
   viewState?: TabViewState;
 }
@@ -127,6 +152,7 @@ interface Tab {
 const App: React.FC = () => {
   const { currentTheme, colors, importThemeFromMain } = useTheme();
   const [tabs, setTabs] = useState<Tab[]>([]);
+  const [clipboardDiffStatus, setClipboardDiffStatus] = useState<string | null>(null);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [secondaryTabId, setSecondaryTabId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<EditorViewMode>('single');
@@ -174,6 +200,7 @@ const App: React.FC = () => {
   const [previewFindRequest, setPreviewFindRequest] = useState(0);
   const isActiveTabPreviewOnlyRef = React.useRef(false);
   const [explorerFolderPath, setExplorerFolderPath] = useState<string | null>(null);
+  const [selectedExplorerFolderPath, setSelectedExplorerFolderPath] = useState<string | null>(null);
   const [favoriteFolders, setFavoriteFolders] = useState<string[]>([]);
   const [explorerRefreshToken, setExplorerRefreshToken] = useState(0);
   const explorerSettingsReadyRef = React.useRef(false);
@@ -209,11 +236,15 @@ const App: React.FC = () => {
    * entry, so one prompt is shown and the user's choice applies to the newest content.
    */
   const reloadPromptsInFlightRef = React.useRef(
-    new Map<string, { filePath: string; content: string; eol: EolKind; encoding?: EncodingKind }>()
+    new Map<string, OpenedFile>()
   );
   const [cursorPosition, setCursorPosition] = useState<{ line: number; column: number }>({ line: 1, column: 1 });
   const [selectionSummary, setSelectionSummary] = useState<{ lines: number; chars: number }>({ lines: 0, chars: 0 });
   const [imageMetadata, setImageMetadata] = useState<ImageViewerMetadata | null>(null);
+  const [jsonStatus, setJsonStatus] = useState<string | null>(null);
+  const jsonContainerRef = React.useRef<HTMLDivElement>(null);
+  const [jsonRatio, setJsonRatio] = useState(DEFAULT_SPLIT_RATIO);
+  const [jsonSelection, setJsonSelection] = useState<{ tabId: string; start: number; end: number }>();
 
   const updateSelectionSummary = React.useCallback((editor: any) => {
     const selection = editor?.getSelection?.();
@@ -300,7 +331,7 @@ const App: React.FC = () => {
     tab: Tab,
     filePathOverride: string | null = tab.filePath,
   ): Promise<string | null> => {
-    if (!(await confirmLossySave(w, tab))) return null;
+    if (tab.paged || !(await confirmLossySave(w, tab))) return null;
     const eol = tab.eol ?? 'LF';
     const encoding = tab.encoding && tab.encoding !== DEFAULT_ENCODING ? tab.encoding : undefined;
     if (filePathOverride === null) {
@@ -327,8 +358,17 @@ const App: React.FC = () => {
    * After a lossy save the buffer is replaced with what was written; otherwise
    * the current buffer is kept (it may contain edits made during the save dialog).
    */
-  const savedContentPatch = (tab: Tab, savedContent: string): Partial<Tab> =>
-    savedContent !== tab.content ? { content: savedContent } : {};
+  const savedContentPatch = (tab: Tab, savedContent: string): Partial<Tab> => {
+    const contentPatch = savedContent !== tab.content ? { content: savedContent } : {};
+    const normalized = savedContent.replace(/\r\n?/g, '\n');
+    const onDiskContent = (tab.eol ?? 'LF') === 'CRLF'
+      ? normalized.replace(/\n/g, '\r\n')
+      : normalized;
+    return {
+      ...contentPatch,
+      byteSize: encodeString(onDiskContent, tab.encoding ?? DEFAULT_ENCODING).byteLength,
+    };
+  };
 
   const tabsRef = React.useRef(tabs);
   const activeTabIdRef = React.useRef(activeTabId);
@@ -440,8 +480,8 @@ const App: React.FC = () => {
   }, []);
 
   // Auto-save session whenever tabs, active tab, or reading position changes (disabled in popout windows)
-  // Git diff tabs are transient views and are not restored on the next launch.
-  const persistedTabs = React.useMemo(() => tabs.filter(t => !t.gitDiff), [tabs]);
+  // Git and clipboard diff tabs are transient views and are not restored on the next launch.
+  const persistedTabs = React.useMemo(() => tabs.filter(t => !t.gitDiff && !t.clipboardDiff), [tabs]);
   const persistedActiveTabId = persistedTabs.some(t => t.id === activeTabId) ? activeTabId : (persistedTabs[0]?.id ?? null);
   useSessionPersistence(persistedTabs, persistedActiveTabId, !isPopoutMode, {
     getTabViewState,
@@ -452,7 +492,7 @@ const App: React.FC = () => {
   // re-runs when a path or encoding actually changes (not on every keystroke).
   const watchedFilesKey = JSON.stringify(
     tabs
-      .filter(t => !!t.filePath)
+      .filter(t => !!t.filePath && !t.paged)
       .map(t => ({ filePath: t.filePath as string, encoding: t.encoding ?? DEFAULT_ENCODING })),
   );
 
@@ -633,6 +673,7 @@ const App: React.FC = () => {
             eol: result.eol,
             encoding: result.encoding ?? DEFAULT_ENCODING,
             byteSize: result.byteSize,
+            paged: result.paged,
           },
         ]);
         setActiveTabId(id);
@@ -660,6 +701,50 @@ const App: React.FC = () => {
     tabsRef.current = result.tabs;
     setTabs(result.tabs);
     setActiveTabId(result.activeId);
+  }, []);
+
+  const handleCompareWithClipboard = React.useCallback(async () => {
+    setClipboardDiffStatus(null);
+    const active = tabsRef.current.find(t => t.id === activeTabIdRef.current);
+    if (!active || active.gitDiff || active.clipboardDiff || active.paged) {
+      setClipboardDiffStatus('Open a document tab before comparing with the clipboard.');
+      return;
+    }
+
+    try {
+      const clipboardText = await window.electronAPI.readClipboardText();
+      if (typeof clipboardText !== 'string') {
+        setClipboardDiffStatus('Clipboard text is unavailable.');
+        return;
+      }
+      if (clipboardText.length === 0) {
+        setClipboardDiffStatus('The clipboard is empty.');
+        return;
+      }
+
+      const id = `clipboarddiff-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+      const language = active.language ?? inferLanguageFromFilename(active.filePath ?? active.title);
+      const tab: Tab = {
+        id,
+        title: `Clipboard vs ${active.title}`,
+        filePath: null,
+        content: '',
+        isDirty: false,
+        isPreview: false,
+        readOnly: true,
+        clipboardDiff: {
+          original: clipboardText,
+          modified: active.content,
+          originalLabel: 'Clipboard',
+          modifiedLabel: active.title,
+          language,
+        },
+      };
+      setTabs(prev => [...prev, tab]);
+      setActiveTabId(id);
+    } catch {
+      setClipboardDiffStatus('Clipboard text is unavailable.');
+    }
   }, []);
 
   const handleOpenFileFromExplorer = React.useCallback(
@@ -713,6 +798,7 @@ const App: React.FC = () => {
                     eol: result.eol ?? 'LF',
                     encoding: result.encoding ?? DEFAULT_ENCODING,
                     byteSize: result.byteSize,
+                    paged: result.paged,
                     isPreview: true,
                   }
                 : t,
@@ -735,6 +821,7 @@ const App: React.FC = () => {
             eol: result.eol ?? 'LF',
             encoding: result.encoding ?? DEFAULT_ENCODING,
             byteSize: result.byteSize,
+            paged: result.paged,
             isPreview: wantPreview,
           },
         ]);
@@ -861,6 +948,7 @@ const App: React.FC = () => {
                           encoding: fileData.encoding ?? saved.encoding ?? DEFAULT_ENCODING,
                           savedContent: fileData.content,
                           byteSize: fileData.byteSize,
+                          paged: fileData.paged,
                           ...(savedViewState ? { viewState: savedViewState } : {}),
                         };
                       }
@@ -955,7 +1043,7 @@ const App: React.FC = () => {
 
       w.electronAPI.onOpenFile(async () => {
         try {
-          const openedFiles: Array<{ filePath: string; content: string; eol: EolKind; encoding?: EncodingKind; byteSize?: number }> | null =
+          const openedFiles: OpenedFile[] | null =
             await w.electronAPI.openFileDialog();
           if (!Array.isArray(openedFiles) || openedFiles.length === 0) return;
 
@@ -985,6 +1073,7 @@ const App: React.FC = () => {
               eol: item.eol ?? 'LF',
               encoding: item.encoding ?? DEFAULT_ENCODING,
               byteSize: item.byteSize,
+              paged: item.paged,
             });
             lastTargetId = id;
           });
@@ -1023,7 +1112,7 @@ const App: React.FC = () => {
         const active = activeTabIdRef.current;
         if (!active) return;
         const currentTab = tabsRef.current.find((t: Tab) => t.id === active);
-        if (!currentTab || currentTab.gitDiff || isRasterImagePath(currentTab.filePath ?? currentTab.title)) return;
+        if (!currentTab || currentTab.paged || currentTab.gitDiff || currentTab.clipboardDiff || isRasterImagePath(currentTab.filePath ?? currentTab.title)) return;
 
         try {
           const savedPath = await invokeSaveFileDialog(w, currentTab, null);
@@ -1062,14 +1151,9 @@ const App: React.FC = () => {
         }
       });
 
-      w.electronAPI.onExternalFileChange?.(async (data: {
-        filePath: string;
-        content: string;
-        eol: EolKind;
-        encoding?: EncodingKind;
-      }) => {
+      w.electronAPI.onExternalFileChange?.(async (data: OpenedFile) => {
         const target = tabsRef.current.find((t: Tab) => t.filePath === data.filePath);
-        if (!target) return;
+        if (!target || target.paged) return;
         if (isRasterImagePath(target.filePath ?? target.title)) {
           setTabs(prev =>
             prev.map(t =>
@@ -1083,7 +1167,7 @@ const App: React.FC = () => {
         const nextEol = data.eol ?? target.eol ?? 'LF';
         const nextEncoding = data.encoding ?? target.encoding ?? DEFAULT_ENCODING;
         if (
-          target.content === data.content &&
+          !data.paged && target.content === data.content &&
           (target.eol ?? 'LF') === nextEol &&
           (target.encoding ?? DEFAULT_ENCODING) === nextEncoding &&
           !target.isDirty
@@ -1091,6 +1175,8 @@ const App: React.FC = () => {
           return;
         }
         const reloadedFrom = (latest: typeof data) => ({
+          paged: latest.paged,
+          byteSize: latest.byteSize,
           content: latest.content,
           savedContent: latest.content,
           eol: latest.eol ?? target.eol ?? 'LF',
@@ -1138,7 +1224,7 @@ const App: React.FC = () => {
 
       w.electronAPI.onExternalFileDelete?.((data: { filePath: string }) => {
         setTabs(prev => prev.map(t =>
-          t.filePath === data.filePath
+          t.filePath === data.filePath && !t.paged
             ? { ...t, isDirty: true, savedContent: undefined }
             : t
         ));
@@ -1163,7 +1249,7 @@ const App: React.FC = () => {
       });
 
       w.electronAPI.onFind(() => {
-        if (isActiveTabPreviewOnlyRef.current) {
+        if (isActiveTabPreviewOnlyRef.current || tabsRef.current.find(t => t.id === activeTabIdRef.current)?.paged) {
           setPreviewFindRequest(n => n + 1);
           return;
         }
@@ -1190,7 +1276,7 @@ const App: React.FC = () => {
       });
 
       w.electronAPI.onGoToLine?.(() => {
-        if (activeTabIdRef.current) {
+        if (activeTabIdRef.current && !tabsRef.current.find(t => t.id === activeTabIdRef.current)?.paged) {
           setIsGoToLineOpen(true);
         }
       });
@@ -1247,6 +1333,12 @@ const App: React.FC = () => {
         }
       });
 
+      w.electronAPI.onCompareWithClipboard?.(() => {
+        if (!isPopoutMode) {
+          void handleCompareWithClipboard();
+        }
+      });
+
       w.electronAPI.onAlwaysOnTopChanged?.((flag: boolean) => {
         setAlwaysOnTop(Boolean(flag));
       });
@@ -1258,6 +1350,23 @@ const App: React.FC = () => {
       }
 
       w.electronAPI.onTextOperation?.((operation: string) => {
+        if (operation === 'insertUUID') {
+          const secondary = secondaryEditorRef.current?.hasTextFocus?.() ? secondaryEditorRef.current
+            : diffModifiedEditorRef.current?.hasTextFocus?.() ? diffModifiedEditorRef.current : null;
+          const targetId = secondary ? effectiveSecondaryTabIdRef.current : activeTabIdRef.current;
+          if (!canMutateTab(tabsRef.current.find(tab => tab.id === targetId))) return;
+          const editor = secondary ?? editorRef.current;
+          if (!editor?.getModel()) return;
+          const range = editor.getSelection();
+          if (!range) return;
+          const text = crypto.randomUUID();
+          editor.pushUndoStop();
+          editor.executeEdits('insertUUID', [{ range, text, forceMoveMarkers: true }]);
+          editor.pushUndoStop();
+          editor.setPosition({ lineNumber: range.startLineNumber, column: range.startColumn + text.length });
+          editor.focus();
+          return;
+        }
         const activeId = activeTabIdRef.current;
         if (!activeId) return;
         const currentTab = tabsRef.current.find((t: Tab) => t.id === activeId);
@@ -1304,7 +1413,7 @@ const App: React.FC = () => {
         const active = activeTabIdRef.current;
         if (!active) return;
         const currentTab = tabsRef.current.find((t: Tab) => t.id === active);
-        if (!currentTab) return;
+        if (!currentTab || currentTab.paged) return;
         const language = currentTab.language ?? inferLanguageFromFilename(currentTab.filePath ?? currentTab.title);
         w.electronAPI.printPreview(currentTab.content, language, currentTab.title).catch((err: Error) =>
           console.error('Print preview failed:', err)
@@ -1373,7 +1482,7 @@ const App: React.FC = () => {
         w.electronAPI.onMoveToMain(() => {
           const tab = tabsRef.current[0];
           if (!tab) return;
-          const content = editorRef.current?.getValue() ?? tab.content;
+          const content = tab.paged ? '' : editorRef.current?.getValue() ?? tab.content;
           w.electronAPI.moveToMain({ ...tab, content });
         });
       } else {
@@ -1458,6 +1567,7 @@ const App: React.FC = () => {
                 eol: result.eol,
                 encoding: result.encoding ?? DEFAULT_ENCODING,
                 byteSize: result.byteSize,
+                paged: result.paged,
               });
               lastTargetId = id;
             }
@@ -1606,6 +1716,8 @@ const App: React.FC = () => {
         if (fileData) {
           tabToRestore = {
             ...restored,
+            byteSize: fileData.byteSize,
+            paged: fileData.paged,
             content: fileData.content,
             savedContent: fileData.content,
             eol: fileData.eol ?? restored.eol ?? 'LF',
@@ -1840,25 +1952,48 @@ const App: React.FC = () => {
   };
 
   const activeTab = tabs.find(t => t.id === activeTabId);
+  const reduced = (activeTab?.byteSize ?? 0) >= REDUCED_FILE_BYTES &&
+    !isRasterImagePath(activeTab?.filePath ?? activeTab?.title ?? '');
+  const reducedPreferences = { ...editorPrefs, minimap: false, wordWrap: false };
+  const activeTextMetrics = React.useMemo(() => {
+    if (!activeTab || reduced || activeTab.gitDiff || activeTab.clipboardDiff || isRasterImagePath(activeTab.filePath ?? activeTab.title)) {
+      return null;
+    }
+    const content = activeTab.content;
+    const encoding = activeTab.encoding ?? DEFAULT_ENCODING;
+    const eol = activeTab.eol ?? 'LF';
+    const contentBytes = getEncodedTextByteSize(content, eol, encoding);
+    return {
+      wordCount: countWords(content),
+      characterCount: countUnicodeCharacters(content),
+      fileSize: formatStatusFileSize(
+        contentBytes,
+        activeTab.byteSize,
+        activeTab.isDirty ?? false,
+        !activeTab.filePath,
+      ),
+    };
+  }, [activeTab?.content, activeTab?.encoding, activeTab?.eol, activeTab?.byteSize, activeTab?.isDirty, activeTab?.filePath, activeTab?.gitDiff, activeTab?.clipboardDiff, activeTab?.title]);
   const effectiveSecondaryTabId =
-    secondaryTabId && tabs.some(t => t.id === secondaryTabId)
+    secondaryTabId && tabs.some(t => t.id === secondaryTabId && !t.paged)
       ? secondaryTabId
-      : (tabs.find(t => t.id !== activeTabId)?.id ?? activeTabId ?? null);
+      : (tabs.find(t => t.id !== activeTabId && !t.paged)?.id ?? activeTabId ?? null);
   effectiveSecondaryTabIdRef.current = effectiveSecondaryTabId;
   const secondaryTab = tabs.find(t => t.id === effectiveSecondaryTabId);
   diffModifiedTabIdRef.current = secondaryTab?.id ?? null;
 
   const inferredLanguage = activeTab ? inferLanguageFromFilename(activeTab.filePath ?? activeTab.title) : 'plaintext';
-  const effectiveLanguage = activeTab?.language ?? inferredLanguage;
+  const effectiveLanguage = reduced ? 'plaintext' : activeTab?.language ?? inferredLanguage;
+  const isActiveTabJson = effectiveLanguage === 'json';
   const isLanguageInferred = !activeTab?.language;
-  const isActiveTabCsv = activeTab ? isCsvTab(activeTab.filePath ?? activeTab.title, effectiveLanguage) : false;
+  const isActiveTabCsv = activeTab && !reduced ? isCsvTab(activeTab.filePath ?? activeTab.title, effectiveLanguage) : false;
   const isActiveTabMarkdown = activeTab
     ? isMarkdownTab(activeTab.filePath ?? activeTab.title, effectiveLanguage)
     : false;
   const isActiveTabHtml = activeTab
     ? isHtmlTab(activeTab.filePath ?? activeTab.title, effectiveLanguage)
     : false;
-  const isActiveTabPreviewable = isActiveTabMarkdown || isActiveTabHtml;
+  const isActiveTabPreviewable = !reduced && (isActiveTabMarkdown || isActiveTabHtml);
   // Preview-only replaces the single editor view; split and diff views always show text.
   const isActiveTabPreviewOnly =
     previewOnlyMode && isActiveTabPreviewable && (isPopoutMode || viewMode === 'single');
@@ -1866,10 +2001,11 @@ const App: React.FC = () => {
   const isActiveTabRasterImage = activeTab
     ? isRasterImagePath(activeTab.filePath ?? activeTab.title)
     : false;
-  const isActiveTabSvg = activeTab
+  const isActiveTabSvg = activeTab && !reduced
     ? isSvgPath(activeTab.filePath ?? activeTab.title)
     : false;
   const activeCsvViewMode = activeTab?.csvViewMode ?? 'grid';
+  const activeJsonViewMode = activeTab?.jsonViewMode ?? 'text';
   const activeImageViewMode = activeTab?.imageViewMode ?? 'preview';
   const isActiveTabImagePreview =
     isActiveTabRasterImage || (isActiveTabSvg && activeImageViewMode === 'preview');
@@ -1877,7 +2013,8 @@ const App: React.FC = () => {
   const isSecondaryTabRasterImage = secondaryTab
     ? isRasterImagePath(secondaryTab.filePath ?? secondaryTab.title)
     : false;
-  const isSecondaryTabSvg = secondaryTab
+  const secondaryReduced = (secondaryTab?.byteSize ?? 0) >= REDUCED_FILE_BYTES;
+  const isSecondaryTabSvg = secondaryTab && !secondaryReduced
     ? isSvgPath(secondaryTab.filePath ?? secondaryTab.title)
     : false;
   const isSecondaryTabImagePreview =
@@ -1891,8 +2028,9 @@ const App: React.FC = () => {
     const resolvedTheme: 'light' | 'dark' =
       tab.themeOverride ?? (currentThemeRef.current === 'light' ? 'light' : 'dark');
     const tabLang = tab.language ?? inferLanguageFromFilename(tab.filePath ?? tab.title);
-    const isMarkdown = isMarkdownTab(tab.filePath ?? tab.title, tabLang);
-    const isHtml = isHtmlTab(tab.filePath ?? tab.title, tabLang);
+    const allowPreview = (tab.byteSize ?? 0) < REDUCED_FILE_BYTES;
+    const isMarkdown = allowPreview && isMarkdownTab(tab.filePath ?? tab.title, tabLang);
+    const isHtml = allowPreview && isHtmlTab(tab.filePath ?? tab.title, tabLang);
     const mode = isHtml ? ('html' as const) : !isMarkdown ? ('unsupported' as const) : undefined;
     return {
       tabId: tab.id,
@@ -1912,7 +2050,7 @@ const App: React.FC = () => {
   const openMarkdownPreviewForTab = React.useCallback(
     (tabId: string) => {
       const tab = tabsRef.current.find(t => t.id === tabId);
-      if (!tab) return;
+      if (!tab || (tab.byteSize ?? 0) >= REDUCED_FILE_BYTES) return;
       if (tabId !== activeTabIdRef.current) {
         setActiveTabId(tabId);
       }
@@ -1984,6 +2122,44 @@ const App: React.FC = () => {
     if (!activeTabId) return;
     setTabs(prev => prev.map(t => (t.id === activeTabId ? { ...t, imageViewMode: mode } : t)));
   };
+  const setActiveTabJsonViewMode = (mode: JsonViewMode) => {
+    if (!activeTabId) return;
+    setJsonSelection(undefined);
+    setTabs(prev => prev.map(t => (t.id === activeTabId ? { ...t, jsonViewMode: mode } : t)));
+  };
+  const selectJsonNodeInEditor = (node: JsonNode) => {
+    const editor = editorRef.current;
+    const model = editor?.getModel();
+    if (!model) return;
+    const from = model.getPositionAt(node.start);
+    const to = model.getPositionAt(node.end);
+    editor.setSelection({
+      startLineNumber: from.lineNumber,
+      startColumn: from.column,
+      endLineNumber: to.lineNumber,
+      endColumn: to.column,
+    });
+    editor.revealLineInCenter(from.lineNumber);
+    editor.focus();
+  };
+  const applyJsonOperation = (operation: 'format' | 'minify' | 'sort' | 'escape' | 'unescape') => {
+    const tab = tabsRef.current.find(t => t.id === activeTabIdRef.current);
+    if (!tab || !canMutateTab(tab)) return;
+    let result;
+    if (operation === 'format') result = formatJson(tab.content);
+    else if (operation === 'minify') result = minifyJson(tab.content);
+    else if (operation === 'sort') result = sortJsonKeys(tab.content);
+    else if (operation === 'escape') result = { ok: true, text: escapeJsonString(tab.content) };
+    else result = unescapeJsonString(tab.content);
+    if (!result.ok || result.text === undefined) {
+      setJsonStatus(result.error
+        ? `Invalid JSON at line ${result.error.line}, column ${result.error.column}: ${result.error.message}`
+        : 'JSON operation failed.');
+      return;
+    }
+    updateTabContent(tab.id, result.text);
+    setJsonStatus(operation === 'escape' ? 'Escaped JSON string.' : operation === 'unescape' ? 'Unescaped JSON string.' : 'Valid JSON.');
+  };
 
   const togglePreviewOnlyMode = () => setPreviewOnlyMode(prev => !prev);
 
@@ -2027,7 +2203,7 @@ const App: React.FC = () => {
   const secondaryInferredLanguage = secondaryTab
     ? inferLanguageFromFilename(secondaryTab.filePath ?? secondaryTab.title)
     : 'plaintext';
-  const secondaryEffectiveLanguage = secondaryTab?.language ?? secondaryInferredLanguage;
+  const secondaryEffectiveLanguage = secondaryReduced ? 'plaintext' : secondaryTab?.language ?? secondaryInferredLanguage;
 
   const handleLanguageChange = (languageId: string) => {
     if (!activeTabId) return;
@@ -2091,6 +2267,8 @@ const App: React.FC = () => {
         t.id === tab.id
           ? {
               ...t,
+              paged: result.paged,
+              byteSize: result.byteSize,
               content: result.content,
               savedContent: result.content,
               eol: result.eol ?? t.eol ?? 'LF',
@@ -2460,6 +2638,10 @@ const App: React.FC = () => {
     editorDisposablesRef.current.forEach(d => d.dispose());
     editorDisposablesRef.current = [];
     editorRef.current = editor;
+    const disposeListener = editor.onDidDispose?.(() => {
+      if (editorRef.current === editor) editorRef.current = null;
+    });
+    if (disposeListener) editorDisposablesRef.current.push(disposeListener);
     syncEditorIndentationIfNeeded(editor);
 
     const modelDisposable = editor.onDidChangeModel?.(() => {
@@ -2503,6 +2685,16 @@ const App: React.FC = () => {
 
     const selectionDisposable = editor.onDidChangeCursorSelection?.(() => {
       updateSelectionSummary(editor);
+      const tab = tabsRef.current.find(t => t.id === activeTabIdRef.current);
+      if (tab?.jsonViewMode !== 'split') return;
+      const model = editor.getModel();
+      const range = editor.getSelection();
+      if (!model || !range) return;
+      setJsonSelection({
+        tabId: tab.id,
+        start: model.getOffsetAt({ lineNumber: range.startLineNumber, column: range.startColumn }),
+        end: model.getOffsetAt({ lineNumber: range.endLineNumber, column: range.endColumn }),
+      });
     });
     if (selectionDisposable) {
       editorDisposablesRef.current.push(selectionDisposable);
@@ -2515,12 +2707,27 @@ const App: React.FC = () => {
     }
   };
 
+  React.useEffect(() => {
+    if (viewMode !== 'split' || !secondaryTab || !editorRef.current) return;
+    const timer = setTimeout(() => {
+      if (viewMode === 'split' && editorRef.current) {
+        handlePrimaryEditorMount(editorRef.current);
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [viewMode, activeTabId, secondaryTab?.id]);
+
   const handleGoToLine = (lineNumber: number, column = 1) => {
     applyJumpOnEditor(editorRef.current, lineNumber, column);
   };
 
-  const handleSelectFindMatch = (match: TabSearchMatch) => {
+  const handleSelectFindMatch = async (match: TabSearchMatch) => {
     const matchedTab = tabsRef.current.find(t => t.id === match.tabId);
+    if (!matchedTab) {
+      if (!match.filePath) return 'This tab is no longer open.';
+      const error = await openFileByPath(match.filePath);
+      if (error) return error;
+    }
     const needsSvgCodeSwitch =
       matchedTab &&
       isSvgPath(matchedTab.filePath ?? matchedTab.title) &&
@@ -2536,7 +2743,7 @@ const App: React.FC = () => {
         column: match.column,
         matchLength: match.matchLength,
       };
-      setActiveTabId(match.tabId);
+      if (matchedTab) setActiveTabId(match.tabId);
       setTimeout(() => {
         if (pendingJumpRef.current && editorRef.current) {
           const jump = pendingJumpRef.current;
@@ -2547,6 +2754,71 @@ const App: React.FC = () => {
     } else {
       applyJumpOnEditor(editorRef.current, match.lineNumber, match.column, match.matchLength);
     }
+    return null;
+  };
+
+  const handleReplaceInFolder = async (previews: FolderReplacePreview[]) => {
+    const w = window as any;
+    let successes = 0;
+    let skips = 0;
+    let failures = 0;
+    for (const preview of previews) {
+      if (!preview.selected) continue;
+      const openTab = tabsRef.current.find(tab =>
+        tab.filePath && normalizePathForCompare(tab.filePath) === normalizePathForCompare(preview.filePath),
+      );
+      if (openTab && (openTab.isDirty || !canMutateTab(openTab))) {
+        skips++;
+        continue;
+      }
+      try {
+        const latest = w.electronAPI?.readFile
+          ? await w.electronAPI.readFile(preview.filePath, { trackRecent: false })
+          : null;
+        if (!latest || latest.paged) {
+          skips++;
+          continue;
+        }
+        if (latest.content.replace(/\r\n?/g, '\n') !== preview.original.replace(/\r\n?/g, '\n')) {
+          skips++;
+          continue;
+        }
+        const encoding = (preview.encoding ?? openTab?.encoding ?? latest.encoding ?? DEFAULT_ENCODING) as EncodingKind;
+        const eol = preview.eol ?? openTab?.eol ?? latest.eol ?? 'LF';
+        if (w.electronAPI?.saveFileDialog) {
+          const savedPath = await w.electronAPI.saveFileDialog(
+            preview.filePath,
+            preview.replacement,
+            eol,
+            encoding,
+            { disallowOverwritePath: undefined },
+          );
+          if (savedPath) {
+            if (openTab) {
+              setTabs(prev => prev.map(tab => tab.id === openTab.id
+                ? {
+                    ...tab,
+                    content: preview.replacement,
+                    eol,
+                    encoding,
+                    isDirty: false,
+                    savedContent: preview.replacement,
+                    byteSize: encodeString(preview.replacement, encoding).byteLength,
+                  }
+                : tab));
+            }
+            successes++;
+          } else {
+            skips++;
+          }
+        } else {
+          failures++;
+        }
+      } catch {
+        failures++;
+      }
+    }
+    return `Folder replacement complete: ${successes} succeeded, ${skips} skipped, ${failures} failed.`;
   };
 
   const handleReplaceAllInTabs = (
@@ -2564,13 +2836,13 @@ const App: React.FC = () => {
 
   const activeTabContent = activeTab?.content;
   const activeTabLineCount = React.useMemo(() => {
-    if (!activeTabContent) return 1;
+    if (!activeTabContent || !isGoToLineOpen) return 1;
     let lines = 1;
     for (let i = 0; i < activeTabContent.length; i++) {
       if (activeTabContent.charCodeAt(i) === 10) lines++;
     }
     return lines;
-  }, [activeTabContent]);
+  }, [activeTabContent, isGoToLineOpen]);
 
   const handleDragStart = (e: React.DragEvent, index: number) => {
     e.dataTransfer.setData('text/plain', index.toString());
@@ -2645,6 +2917,35 @@ const App: React.FC = () => {
     }
   }, [activeTabId, tabs.length]);
 
+  const searchableTabs = React.useMemo(() => tabs.filter(t => !t.paged && !isRasterImagePath(t.filePath ?? t.title)), [tabs]);
+  const jsonToolbar = isActiveTabJson && activeTab && (
+    <div className="json-ui json-toolbar" data-testid="json-view-toolbar"
+      style={{ background: colors.tabBackground, color: colors.foreground, borderColor: colors.tabHover }}>
+      <div className="json-modes" role="group" aria-label="JSON view">
+        {([['text', 'Text', Braces], ['tree', 'Tree', ListTree], ['split', 'Split', Columns2]] as const).map(([mode, label, Icon]) => (
+          <button key={mode} type="button" data-testid={`json-view-${mode}`} title={label}
+            aria-pressed={activeJsonViewMode === mode} aria-label={label}
+            style={activeJsonViewMode === mode ? { background: colors.tabActiveBackground, borderColor: colors.tabBorder } : undefined}
+            onClick={() => setActiveTabJsonViewMode(mode)}>
+            <Icon size={14} /><span>{label}</span>
+          </button>
+        ))}
+      </div>
+      <div className="json-tools" role="group" aria-label="JSON operations">
+        {([
+          ['format', 'Format', AlignLeft], ['minify', 'Minify', Minimize2], ['sort', 'Sort keys', ArrowDownAZ],
+          ['escape', 'Escape', Quote], ['unescape', 'Unescape', RemoveFormatting],
+        ] as const).map(([operation, label, Icon]) => (
+          <button key={operation} type="button" data-testid={`json-operation-${operation}`}
+            title={label} aria-label={label} disabled={isTabReadOnly(activeTab)} onClick={() => applyJsonOperation(operation)}>
+            <Icon size={14} /><span>{label}</span>
+          </button>
+        ))}
+      </div>
+      {jsonStatus && <span role="status" data-testid="json-status">{jsonStatus}</span>}
+    </div>
+  );
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', backgroundColor: colors.background, color: colors.foreground }}>
       {/* Workspace Row: File Explorer Sidebar + Editor Column (Tab Bar + Editor Area) */}
@@ -2658,6 +2959,7 @@ const App: React.FC = () => {
           panelVisibility={sidebarPanelVisibility}
           onHidePanel={handleHideSidebarPanel}
           rootFolderPath={explorerFolderPath}
+          onSelectedFolderChange={setSelectedExplorerFolderPath}
           tabs={tabs}
           activeTabId={activeTabId}
           onSelectTab={setActiveTabId}
@@ -2730,7 +3032,7 @@ const App: React.FC = () => {
                 color: tab.isDirty ? dirtyColor : surfaceFgFor(tab.themeOverride)
               }}
             >
-              {tab.readOnly && (
+              {(tab.readOnly || tab.paged) && (
                 <span
                   data-testid={`tab-readonly-indicator-${tab.id}`}
                   title="Read-only"
@@ -2828,6 +3130,7 @@ const App: React.FC = () => {
           </button>
           <button
             data-testid="split-view-toggle"
+            disabled={!!activeTab?.paged}
             aria-label={viewMode !== 'single' ? 'Close Split View' : 'Side-by-Side Split View'}
             aria-pressed={viewMode !== 'single'}
             onClick={toggleSplitView}
@@ -2927,7 +3230,7 @@ const App: React.FC = () => {
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', minWidth: 0, overflow: 'hidden' }}>
-            {activeTab.readOnly && (
+            {(activeTab.readOnly || activeTab.paged) && (
               <span
                 data-testid={`tab-readonly-indicator-${activeTab.id}`}
                 title="Read-only"
@@ -2982,7 +3285,7 @@ const App: React.FC = () => {
       )}
 
       {/* Split / Diff control strip */}
-      {!isPopoutMode && activeTab && !activeTab.gitDiff && viewMode !== 'single' && (
+      {!isPopoutMode && activeTab && !activeTab.paged && !activeTab.gitDiff && !activeTab.clipboardDiff && viewMode !== 'single' && (
         <div
           data-testid="split-diff-toolbar"
           style={{
@@ -3047,7 +3350,7 @@ const App: React.FC = () => {
                 color: colors.foreground,
               }}
             >
-              {tabs.map(t => (
+              {tabs.filter(t => !t.paged).map(t => (
                 <option key={t.id} value={t.id}>
                   {t.title}{t.isDirty ? ' *' : ''}
                 </option>
@@ -3109,9 +3412,46 @@ const App: React.FC = () => {
       )}
 
       {/* Editor Area */}
+      {clipboardDiffStatus && (
+        <div
+          data-testid="clipboard-diff-status"
+          role="status"
+          style={{
+            display: 'flex', alignItems: 'center', gap: '8px',
+            margin: '6px 8px 0',
+            padding: '6px 8px',
+            borderRadius: '4px',
+            border: `1px solid ${colors.tabHover}`,
+            color: colors.foreground,
+            backgroundColor: colors.background,
+            fontSize: '12px',
+          }}
+        >
+          <Clipboard size={14} />
+          <span style={{ flex: 1 }}>{clipboardDiffStatus}</span>
+          <button type="button" className="workspace-action" aria-label="Dismiss clipboard message"
+            onClick={() => setClipboardDiffStatus(null)}><X size={14} /></button>
+        </div>
+      )}
       <div style={{ flexGrow: 1, minWidth: 0, minHeight: 0, overflow: 'hidden', backgroundColor: activeTab ? surfaceBgFor(activeTab.themeOverride) : undefined }}>
         {activeTab ? (
-          activeTab.gitDiff ? (
+          activeTab.paged && activeTab.filePath ? (
+            <LargeFileView key={activeTab.filePath} path={activeTab.filePath} file={activeTab.paged} findRequest={previewFindRequest} />
+          ) : activeTab.clipboardDiff ? (
+            <div
+              data-testid="clipboard-diff-tab-container"
+              style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%', padding: '6px 8px', boxSizing: 'border-box', backgroundColor: colors.background }}
+            >
+              <GitDiffView
+                key={activeTab.id}
+                directDiff={activeTab.clipboardDiff}
+                colors={colors}
+                isLightTheme={currentTheme === 'light'}
+                fontSize={editorPrefs.fontSize}
+                fontFamily={editorPrefs.fontFamily}
+              />
+            </div>
+          ) : activeTab.gitDiff ? (
             <div
               data-testid="git-diff-tab-container"
               style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%', padding: '6px 8px', boxSizing: 'border-box', backgroundColor: colors.background }}
@@ -3167,7 +3507,7 @@ const App: React.FC = () => {
                     value={activeTab.content}
                     onChange={handleEditorChange}
                     onMount={handlePrimaryEditorMount}
-                    options={toMonacoEditorOptions(editorPrefs, 'split', { readOnly: isTabReadOnly(activeTab) })}
+                    options={toMonacoEditorOptions(reduced ? reducedPreferences : editorPrefs, 'split', { readOnly: isTabReadOnly(activeTab) })}
                   />
                 )}
               </div>
@@ -3217,7 +3557,7 @@ const App: React.FC = () => {
                     value={secondaryTab.content}
                     onChange={handleSecondaryEditorChange}
                     onMount={handleSecondaryEditorMount}
-                    options={toMonacoEditorOptions(editorPrefs, 'split', { readOnly: isTabReadOnly(secondaryTab) })}
+                    options={toMonacoEditorOptions(secondaryReduced ? reducedPreferences : editorPrefs, 'split', { readOnly: isTabReadOnly(secondaryTab) })}
                   />
                 )}
               </div>
@@ -3264,6 +3604,40 @@ const App: React.FC = () => {
               }}
               themeMode={(activeTab.themeOverride ?? (currentTheme === 'light' ? 'light' : 'dark'))}
             />
+          ) : isActiveTabJson && activeJsonViewMode !== 'text' ? (
+            <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
+              {jsonToolbar}
+              <div ref={jsonContainerRef} style={{ display: 'flex', flex: 1, minHeight: 0 }}>
+                {activeJsonViewMode === 'split' && (
+                  <>
+                    <div data-testid="json-split-editor" style={{ flex: `0 0 calc(${jsonRatio * 100}% - 2px)`, minWidth: 0, height: '100%' }}>
+                      <Editor
+                        height="100%"
+                        theme={(activeTab.themeOverride ?? (currentTheme === 'light' ? 'light' : 'dark')) === 'light' ? 'light' : 'vs-dark'}
+                        path={activeTab.title}
+                        language="json"
+                        value={activeTab.content}
+                        onChange={handleEditorChange}
+                        onMount={handlePrimaryEditorMount}
+                        options={toMonacoEditorOptions(editorPrefs, 'single', { readOnly: isTabReadOnly(activeTab) })}
+                      />
+                    </div>
+                    <SplitSash ratio={jsonRatio} containerRef={jsonContainerRef} onChange={setJsonRatio}
+                      onCommit={setJsonRatio} testId="json-sash" ariaLabel="Resize JSON tree" />
+                  </>
+                )}
+                <JsonView
+                  key={activeTab.id}
+                  content={activeTab.content}
+                  mode={activeJsonViewMode}
+                  readOnly={isTabReadOnly(activeTab)}
+                  onChange={value => updateTabContent(activeTab.id, value)}
+                  editorRange={activeJsonViewMode === 'split' && jsonSelection?.tabId === activeTab.id ? jsonSelection : undefined}
+                  onSelectNode={activeJsonViewMode === 'split' ? selectJsonNodeInEditor : undefined}
+                  colors={colors}
+                />
+              </div>
+            </div>
           ) : isActiveTabCsv && activeCsvViewMode === 'grid' ? (
             <CsvGridEditor
               content={activeTab.content}
@@ -3282,6 +3656,7 @@ const App: React.FC = () => {
             />
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
+              {jsonToolbar}
               {isActiveTabCsv && (
                 <div
                   data-testid="csv-raw-text-banner"
@@ -3357,7 +3732,7 @@ const App: React.FC = () => {
                   value={activeTab.content}
                   onChange={handleEditorChange}
                   onMount={handlePrimaryEditorMount}
-                  options={toMonacoEditorOptions(editorPrefs, 'single', { readOnly: isTabReadOnly(activeTab) })}
+                  options={toMonacoEditorOptions(reduced ? reducedPreferences : editorPrefs, 'single', { readOnly: isTabReadOnly(activeTab) })}
                 />
               </div>
             </div>
@@ -3377,10 +3752,13 @@ const App: React.FC = () => {
       {!isPopoutMode && (
         <FindInTabsPanel
           isOpen={isFindInTabsOpen}
-          tabs={tabs.filter(t => !isRasterImagePath(t.filePath ?? t.title))}
+          tabs={searchableTabs}
+          folderScopePath={explorerFolderPath}
+          selectedFolderPath={selectedExplorerFolderPath}
           onClose={() => setIsFindInTabsOpen(false)}
           onSelectMatch={handleSelectFindMatch}
           onReplaceAllInTabs={handleReplaceAllInTabs}
+          onReplaceInFolder={handleReplaceInFolder}
         />
       )}
 
@@ -3538,7 +3916,7 @@ const App: React.FC = () => {
               const targetLang =
                 target?.language ??
                 inferLanguageFromFilename(target?.filePath ?? target?.title);
-              if (!target || !isPreviewableTab(target.filePath ?? target.title, targetLang)) {
+              if (!target || (target.byteSize ?? 0) >= REDUCED_FILE_BYTES || !isPreviewableTab(target.filePath ?? target.title, targetLang)) {
                 return null;
               }
               const targetIsHtml = isHtmlTab(target.filePath ?? target.title, targetLang);
@@ -3566,6 +3944,7 @@ const App: React.FC = () => {
                 </div>
               );
             })()}
+            {!activeTab?.paged && !tabs.find(t => t.id === tabContextMenu.tabId)?.paged && <>
             <div
               role="menuitem"
               data-testid="tab-context-split-view"
@@ -3598,6 +3977,7 @@ const App: React.FC = () => {
             >
               Compare with Active Tab
             </div>
+            </>}
 
             {(() => {
               const target = tabs.find(t => t.id === tabContextMenu.tabId);
@@ -4004,6 +4384,7 @@ const App: React.FC = () => {
       {/* Status Bar */}
       <div
         data-testid="status-bar"
+        className="workspace-status"
         style={{
           display: 'flex',
           justifyContent: 'space-between',
@@ -4024,7 +4405,9 @@ const App: React.FC = () => {
             opacity: 0.9,
           }}
         >
-          {activeTab && isActiveTabImagePreview ? (
+          {activeTab?.paged ? (
+            <span>Large file · Read-only</span>
+          ) : activeTab && isActiveTabImagePreview ? (
             <>
               <span data-testid="status-image-format">
                 {getImageFormatLabel(activeTab.filePath ?? activeTab.title)} Image
@@ -4059,13 +4442,27 @@ const App: React.FC = () => {
                 </span>
               )}
               {activeTab && (
-                <span data-testid="status-selection-summary">
+                <span data-testid="status-selection-summary" hidden={!selectionSummary.chars && !selectionSummary.lines}>
                   Sel {selectionSummary.lines}L, {selectionSummary.chars}C
                 </span>
               )}
-              {activeTab && (
-                <span data-testid="status-total-characters">
-                  Chars {activeTab.content.length}
+              {reduced && <span data-testid="reduced-file-mode" title="Plain text editing with document metrics disabled">Large file · Reduced features</span>}
+              {activeTab && activeTextMetrics && (
+                <span className="document-count" data-testid="status-total-characters" title="Characters in document">
+                  Chars {activeTextMetrics.characterCount}
+                </span>
+              )}
+              {activeTab && activeTextMetrics && (
+                <span data-testid="status-word-count" title="Words in document">
+                  Words {activeTextMetrics.wordCount}
+                </span>
+              )}
+              {activeTab && activeTextMetrics && (
+                <span
+                  data-testid="status-file-size"
+                  title={activeTab.isDirty && activeTab.filePath ? 'Unsaved content size and on-disk file size' : 'File size'}
+                >
+                  {activeTextMetrics.fileSize}
                 </span>
               )}
               {activeTab && showWhitespace && (
@@ -4092,33 +4489,18 @@ const App: React.FC = () => {
         {activeTab && canToggleReadOnly(activeTab) && (
         <button
           data-testid="status-readonly-toggle"
+          className="workspace-action"
           aria-label={activeTab.readOnly ? 'Unlock tab (disable read-only mode)' : 'Lock tab (enable read-only mode)'}
           aria-pressed={Boolean(activeTab.readOnly)}
           onClick={() => toggleTabReadOnly(activeTab.id)}
           title={activeTab.readOnly ? 'Read-only mode active — click to unlock' : 'Editable — click to lock as read-only'}
-          style={{
-            height: '22px',
-            marginRight: '6px',
-            padding: '0 8px',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '4px',
-            cursor: 'pointer',
-            borderRadius: '4px',
-            border: `1px solid ${activeTab.readOnly ? colors.tabBorder : colors.tabHover}`,
-            backgroundColor: activeTab.readOnly ? colors.tabActiveBackground : colors.tabBackground,
-            color: colors.foreground,
-            opacity: activeTab.readOnly ? 1 : 0.65,
-            fontSize: '11px',
-            fontWeight: activeTab.readOnly ? 600 : 400,
-            whiteSpace: 'nowrap',
-          }}
+          style={{ color: colors.foreground, '--accent': colors.tabBorder } as React.CSSProperties}
         >
-          <Lock size={11} aria-hidden="true" />
+          {activeTab.readOnly ? <Lock size={12} /> : <LockOpen size={12} />}
           <span>{activeTab.readOnly ? 'Read-only' : 'Editable'}</span>
         </button>
         )}
-        {!isActiveTabImagePreview && (
+        {!isActiveTabImagePreview && !activeTab?.paged && (
         <button
           data-testid="whitespace-toggle"
           aria-label={showWhitespace ? 'Hide Whitespace & EOL' : 'Show Whitespace & EOL'}
@@ -4146,7 +4528,7 @@ const App: React.FC = () => {
           ¶
         </button>
         )}
-        {!isActiveTabImagePreview && (
+        {!isActiveTabImagePreview && !reduced && (
         <button
           data-testid="word-wrap-toggle"
           aria-label={wordWrap ? 'Disable Word Wrap' : 'Enable Word Wrap'}
@@ -4189,7 +4571,7 @@ const App: React.FC = () => {
           </svg>
         </button>
         )}
-        {activeTab && !isActiveTabImagePreview && (
+        {activeTab && !activeTab.paged && !isActiveTabImagePreview && (
           <EncodingSelector
             encoding={activeTab.encoding ?? DEFAULT_ENCODING}
             canReopen={!!activeTab.filePath}
@@ -4205,7 +4587,7 @@ const App: React.FC = () => {
             }}
           />
         )}
-        {activeTab && !isActiveTabImagePreview && (
+        {activeTab && !activeTab.paged && !isActiveTabImagePreview && (
           <LineEndingSelector
             eol={activeTab.eol ?? 'LF'}
             disabled={isTabReadOnly(activeTab)}
@@ -4219,7 +4601,7 @@ const App: React.FC = () => {
             }}
           />
         )}
-        {activeTab && !isActiveTabImagePreview && (
+        {activeTab && !reduced && !isActiveTabImagePreview && (
           <LanguageSelector
             languageId={effectiveLanguage}
             inferred={isLanguageInferred}

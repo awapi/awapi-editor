@@ -21,6 +21,8 @@ const mockModelsByPath = new Map<
     insertSpaces: boolean;
     getValueLengthInRange: ReturnType<typeof vi.fn>;
     getValueInRange: ReturnType<typeof vi.fn>;
+    getOffsetAt: ReturnType<typeof vi.fn>;
+    getPositionAt: ReturnType<typeof vi.fn>;
     updateOptions: ReturnType<typeof vi.fn>;
   }
 >();
@@ -36,6 +38,8 @@ const getOrCreateMockModel = (path: string) => {
       insertSpaces: true,
       getValueLengthInRange: vi.fn(() => mockSelectionCharCount),
       getValueInRange: vi.fn(() => 'x'.repeat(mockSelectionCharCount)),
+      getOffsetAt: vi.fn(({ column }: { column: number }) => column - 1),
+      getPositionAt: vi.fn((offset: number) => ({ lineNumber: 1, column: offset + 1 })),
       updateOptions: vi.fn((opts: { tabSize?: number; insertSpaces?: boolean }) => {
         if (typeof opts.tabSize === 'number') model!.tabSize = opts.tabSize;
         if (typeof opts.insertSpaces === 'boolean') model!.insertSpaces = opts.insertSpaces;
@@ -106,6 +110,8 @@ const mockEditorInstance = {
   getScrollTop: vi.fn(() => 0),
   getScrollLeft: vi.fn(() => 0),
   getSelection: vi.fn(() => mockSelection),
+  executeEdits: vi.fn(),
+  pushUndoStop: vi.fn(),
   setPosition: vi.fn(),
   setScrollTop: vi.fn(),
   setScrollLeft: vi.fn(),
@@ -222,6 +228,7 @@ describe('Editor Core Tests', () => {
       onToggleWhitespace: vi.fn(),
       onToggleSplitView: vi.fn(),
       onToggleDiffView: vi.fn(),
+      onCompareWithClipboard: vi.fn(),
       getAlwaysOnTop: vi.fn().mockResolvedValue(false),
       setAlwaysOnTop: vi.fn().mockResolvedValue(true),
       toggleAlwaysOnTop: vi.fn().mockResolvedValue(true),
@@ -312,7 +319,7 @@ describe('Editor Core Tests', () => {
     });
 
     const renderApp = async () => {
-      render(<ThemeProvider><App /></ThemeProvider>);
+      const { unmount } = render(<ThemeProvider><App /></ThemeProvider>);
       await waitFor(() => screen.getByTestId('tab-title-tab-1'));
     };
 
@@ -493,7 +500,36 @@ describe('Editor Core Tests', () => {
     await waitFor(() => screen.getByTestId('status-cursor-position'));
     expect(screen.getByTestId('status-cursor-position').textContent).toBe('Ln 1, Col 1');
     expect(screen.getByTestId('status-selection-summary').textContent).toBe('Sel 0L, 0C');
+    expect(screen.getByTestId('status-selection-summary').hidden).toBe(true);
     expect(screen.getByTestId('status-total-characters').textContent).toBe('Chars 0');
+  });
+
+  it('shows Unicode word count and clean or unsaved file sizes in the status bar', async () => {
+    (window as any).electronAPI.loadSession.mockResolvedValue({
+      activeTabId: 'tab-1',
+      tabs: [
+        {
+          id: 'tab-1',
+          title: 'hello.txt',
+          filePath: '/tmp/hello.txt',
+          content: 'Hello 😀 café',
+          isDirty: true,
+          eol: 'LF',
+          encoding: 'utf-8',
+          byteSize: 10,
+        },
+      ],
+    });
+
+    render(
+      <ThemeProvider>
+        <App />
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('status-word-count').textContent).toBe('Words 2'));
+    expect(screen.getByTestId('status-total-characters').textContent).toBe('Chars 12');
+    expect(screen.getByTestId('status-file-size').textContent).toBe('Size 16 B, 10 B on disk');
   });
 
   it('updates total characters when editor content changes', async () => {
@@ -511,6 +547,94 @@ describe('Editor Core Tests', () => {
     });
 
     await waitFor(() => expect(screen.getByTestId('status-total-characters').textContent).toBe('Chars 11'));
+  });
+
+  it('restores a paged tab without giving any save or unlock command its partial contents', async () => {
+    const api = window.electronAPI;
+    const paged = { size: 1_000_000_000, mtimeMs: 1, encoding: 'utf-8' as const };
+    const tab = { id: 'large', title: 'large.json', filePath: '/large.json', isDirty: false, content: '' };
+    api.loadSession = vi.fn().mockResolvedValue({ tabs: [tab], activeTabId: tab.id });
+    api.readFile = vi.fn().mockResolvedValue({ ...tab, paged, byteSize: paged.size, eol: 'LF' });
+    api.readLargePage = vi.fn().mockResolvedValue({ text: 'partial data', start: 0, end: 12 });
+    api.saveFileDialog = vi.fn();
+    render(<ThemeProvider><App /></ThemeProvider>);
+    await screen.findByText('partial data');
+    expect(screen.queryByTestId('json-view-toolbar')).toBeNull();
+    expect(api.syncWatchedFiles).toHaveBeenLastCalledWith([]);
+    await act(async () => {
+      for (const listener of [api.onToggleReadOnly, api.onSaveFile, api.onSaveAsFile, api.onSaveAllFiles]) {
+        await vi.mocked(listener).mock.calls[0][0]();
+      }
+    });
+    expect(api.saveFileDialog).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('status-readonly-toggle')).toBeNull();
+    expect(screen.getByTestId('large-file-view')).toBeTruthy();
+  });
+
+  it('keeps 20 MB documents editable without grid parsing, minimap or word counting', async () => {
+    const api = window.electronAPI;
+    api.openFileDialog = vi.fn().mockResolvedValue([{
+      filePath: '/large.csv', byteSize: 20_000_000, content: 'a,b', eol: 'LF',
+    }]);
+    render(<ThemeProvider><App /></ThemeProvider>);
+    await screen.findByText('Untitled');
+    await act(async () => { await vi.mocked(api.onOpenFile).mock.calls[0][0](); });
+    expect(screen.getByTestId('reduced-file-mode')).toBeTruthy();
+    expect(screen.queryByTestId('status-word-count')).toBeNull();
+    expect(capturedEditorPropsList.at(-1)).toMatchObject({
+      language: 'plaintext', value: 'a,b', options: { minimap: { enabled: false }, readOnly: false },
+    });
+  });
+
+  it('offers JSON Text, Tree and Split views and applies local JSON operations', async () => {
+    (window as any).electronAPI.loadSession.mockResolvedValue({
+      activeTabId: 'json-1',
+      tabs: [
+        { id: 'json-1', title: 'data.json', filePath: '/tmp/data.json', content: '{"b":2,"a":1}', isDirty: false, eol: 'LF', encoding: 'utf-8' },
+      ],
+    });
+    (window as any).electronAPI.readFile.mockResolvedValue({
+      filePath: '/tmp/data.json',
+      content: '{"b":2,"a":1}',
+      eol: 'LF',
+      encoding: 'utf-8',
+    });
+    const { unmount } = render(<ThemeProvider><App /></ThemeProvider>);
+    await waitFor(() => expect(screen.getByTestId('json-view-toolbar')).toBeTruthy());
+    expect(screen.getByTestId('json-view-text').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('json-tree-view')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('json-view-tree'));
+    expect(screen.getByTestId('json-tree-view')).toBeTruthy();
+    expect(screen.queryByTestId('json-split-editor')).toBeNull();
+    expect(screen.queryByTestId('json-sash')).toBeNull();
+    mockEditorInstance.setSelection.mockClear();
+    fireEvent.click(screen.getByTestId('json-key-$.a'));
+    expect(screen.getByText('$.a')).toBeTruthy();
+    expect(mockEditorInstance.setSelection).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId('json-view-split'));
+    expect(screen.getByTestId('json-split-editor')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('json-key-$.b'));
+    expect(mockEditorInstance.setSelection).toHaveBeenCalledWith({
+      startLineNumber: 1, startColumn: 6, endLineNumber: 1, endColumn: 7,
+    });
+    setMockSelection({ startLineNumber: 1, startColumn: 9, endLineNumber: 1, endColumn: 9 }, 0, true);
+    act(() => emitCursorSelectionChange());
+    expect(screen.getByTestId('json-key-$.a').getAttribute('aria-pressed')).toBe('true');
+    const sash = screen.getByLabelText('Resize JSON tree');
+    expect(sash.getAttribute('aria-valuenow')).toBe('50');
+    fireEvent.keyDown(sash, { key: 'ArrowLeft' });
+    const resized = sash.getAttribute('aria-valuenow');
+    expect(Number(resized)).toBeLessThan(50);
+    fireEvent.click(screen.getByTestId('json-view-tree'));
+    fireEvent.click(screen.getByTestId('json-operation-sort'));
+    await waitFor(() => expect(screen.getByTestId('json-status').textContent).toBe('Valid JSON.'));
+    fireEvent.click(screen.getByTestId('json-view-split'));
+    expect(screen.getByTestId('json-sash').getAttribute('aria-valuenow')).toBe(resized);
+    fireEvent.click(screen.getByTestId('json-view-text'));
+    expect(screen.queryByTestId('json-tree-view')).toBeNull();
+    unmount();
   });
 
   it('updates cursor and selection summaries from Monaco cursor events', async () => {
@@ -540,6 +664,7 @@ describe('Editor Core Tests', () => {
 
     await waitFor(() => expect(screen.getByTestId('status-cursor-position').textContent).toBe('Ln 3, Col 7'));
     expect(screen.getByTestId('status-selection-summary').textContent).toBe('Sel 3L, 18C');
+    expect(screen.getByTestId('status-selection-summary').hidden).toBe(false);
   });
 
   it('should toggle word wrap title on click', () => {
@@ -2051,6 +2176,38 @@ describe('Editor Core Tests', () => {
       expect(wsBtn.getAttribute('aria-pressed')).toBe('false');
     });
 
+    it.each([
+      { startLineNumber: 1, startColumn: 3, endLineNumber: 1, endColumn: 3 },
+      { startLineNumber: 1, startColumn: 2, endLineNumber: 2, endColumn: 4 },
+    ])('inserts a UUID v4 as one isolated edit at $startColumn through $endLineNumber:$endColumn', async range => {
+      let run: ((operation: string) => void) | undefined;
+      window.electronAPI.onTextOperation = vi.fn(cb => { run = cb; });
+      window.electronAPI.loadSession = vi.fn().mockResolvedValue({
+        activeTabId: 'uuid',
+        tabs: [{ id: 'uuid', title: 'uuid.txt', filePath: null, content: 'abc\ndef', isDirty: true, eol: 'LF' }],
+      });
+      render(<ThemeProvider><App /></ThemeProvider>);
+      await screen.findByTestId('tab-title-uuid');
+      setMockSelection(range, range.endLineNumber === 1 ? 0 : 6, range.endLineNumber === 1);
+      const { executeEdits, pushUndoStop, setPosition } = mockEditorInstance;
+      executeEdits.mockClear();
+      pushUndoStop.mockClear();
+      act(() => run?.('insertUUID'));
+      expect(executeEdits).toHaveBeenCalledTimes(1);
+      expect(executeEdits).toHaveBeenCalledWith('insertUUID', [expect.objectContaining({
+        range: expect.objectContaining(range),
+        text: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i),
+      })]);
+      expect(pushUndoStop).toHaveBeenCalledTimes(2);
+      expect(pushUndoStop.mock.invocationCallOrder[0]).toBeLessThan(executeEdits.mock.invocationCallOrder[0]);
+      expect(pushUndoStop.mock.invocationCallOrder[1]).toBeGreaterThan(executeEdits.mock.invocationCallOrder[0]);
+      expect(setPosition).toHaveBeenLastCalledWith({ lineNumber: 1, column: range.startColumn + 36 });
+      fireEvent.click(screen.getByTestId('status-readonly-toggle'));
+      act(() => run?.('insertUUID'));
+      expect(executeEdits).toHaveBeenCalledTimes(1);
+      expect(pushUndoStop).toHaveBeenCalledTimes(2);
+    });
+
     it('runs Line & Text Operations via menu:textOperation IPC', async () => {
       let textOpCb: ((op: string) => void) | null = null;
       (window as any).electronAPI.onTextOperation = vi.fn((cb) => { textOpCb = cb; });
@@ -2085,6 +2242,23 @@ describe('Editor Core Tests', () => {
         textOpCb?.('removeDuplicateLines');
       });
       await waitFor(() => expect(screen.getByTestId('status-total-characters').textContent).toBe('Chars 5'));
+    });
+
+    it('opens an unopened folder search result in a real document tab', async () => {
+      const api = window.electronAPI;
+      let showSearch: (() => void) | undefined;
+      api.onFindInTabs = vi.fn(cb => { showSearch = cb; });
+      api.loadSettings = vi.fn().mockResolvedValue({ explorerFolderPath: '/repo' });
+      api.listQuickOpenFiles = vi.fn().mockResolvedValue({ ok: true, files: ['/repo/target.txt'] });
+      api.readFile = vi.fn().mockResolvedValue({ filePath: '/repo/target.txt', content: 'first\nneedle', encoding: 'utf-8', eol: 'LF' });
+      render(<ThemeProvider><App /></ThemeProvider>);
+      await waitFor(() => expect(showSearch).toBeDefined());
+      act(() => showSearch?.());
+      fireEvent.change(screen.getByLabelText('Search scope'), { target: { value: 'current-folder' } });
+      fireEvent.change(screen.getByLabelText('Find'), { target: { value: 'needle' } });
+      fireEvent.click(await screen.findByTestId('find-in-tabs-match-folder:/repo/target.txt-0'));
+      await waitFor(() => expect(screen.getByTestId('status-total-characters').textContent).toBe('Chars 12'));
+      await waitFor(() => expect(screen.getByTestId('status-cursor-position').textContent).toBe('Ln 2, Col 1'));
     });
 
     it('searches and replaces across all open tabs using FindInTabsPanel via onFindInTabs IPC and does not render the tab-bar search button', async () => {
@@ -2153,6 +2327,58 @@ describe('Editor Core Tests', () => {
         alwaysOnTopChangedCb?.(false);
       });
       await waitFor(() => expect(screen.queryByTestId('status-always-on-top')).toBeNull());
+    });
+
+    it('compares the active document with clipboard text without persisting the transient tab', async () => {
+      let compareClipboardCb: (() => void) | undefined;
+      (window as any).electronAPI.onCompareWithClipboard = vi.fn((cb: () => void) => {
+        compareClipboardCb = cb;
+        return () => {};
+      });
+      (window as any).electronAPI.readClipboardText = vi.fn().mockResolvedValue('clipboard text');
+      (window as any).electronAPI.loadSession.mockResolvedValue({
+        activeTabId: 'tab-1',
+        tabs: [
+          { id: 'tab-1', title: 'notes.txt', filePath: null, content: 'document text', isDirty: true, eol: 'LF' },
+        ],
+      });
+
+      render(<ThemeProvider><App /></ThemeProvider>);
+      await waitFor(() => screen.getByText(/notes\.txt/));
+
+      act(() => compareClipboardCb?.());
+      await waitFor(() => expect(screen.getByTestId('clipboard-diff-tab-container')).toBeTruthy());
+      expect(screen.getByText(/Clipboard vs notes\.txt/)).toBeTruthy();
+
+      await waitFor(() => expect((window as any).electronAPI.saveSession).toHaveBeenCalled());
+      const savedSession = (window as any).electronAPI.saveSession.mock.calls.at(-1)?.[0];
+      expect(savedSession.tabs).toHaveLength(1);
+      expect(savedSession.tabs[0].title).toBe('notes.txt');
+    });
+
+    it('shows an empty clipboard state without changing the active document', async () => {
+      let compareClipboardCb: (() => void) | undefined;
+      (window as any).electronAPI.onCompareWithClipboard = vi.fn((cb: () => void) => {
+        compareClipboardCb = cb;
+        return () => {};
+      });
+      (window as any).electronAPI.readClipboardText = vi.fn().mockResolvedValue('');
+      (window as any).electronAPI.loadSession.mockResolvedValue({
+        activeTabId: 'tab-1',
+        tabs: [
+          { id: 'tab-1', title: 'notes.txt', filePath: null, content: 'document text', isDirty: true, eol: 'LF' },
+        ],
+      });
+
+      render(<ThemeProvider><App /></ThemeProvider>);
+      await waitFor(() => screen.getByText(/notes\.txt/));
+      act(() => compareClipboardCb?.());
+
+      await waitFor(() => expect(screen.getByTestId('clipboard-diff-status').textContent).toBe('The clipboard is empty.'));
+      fireEvent.click(screen.getByLabelText('Dismiss clipboard message'));
+      expect(screen.queryByTestId('clipboard-diff-status')).toBeNull();
+      expect(screen.queryByTestId('clipboard-diff-tab-container')).toBeNull();
+      expect(screen.getByTestId('tab-title-tab-1').textContent).toContain('notes.txt');
     });
 
     it('toggles Side-by-Side Split View and Diff View across two open tabs', async () => {
@@ -2311,8 +2537,8 @@ describe('Editor Core Tests', () => {
 
       fireEvent.click(screen.getByTestId('split-view-toggle'));
       expect(screen.getByTestId('split-left-pane')).toBeTruthy();
-      expect(cursorPositionListener).toBeDefined();
-      expect(cursorSelectionListener).toBeDefined();
+      await waitFor(() => expect(cursorPositionListener).toBeDefined());
+      await waitFor(() => expect(cursorSelectionListener).toBeDefined());
 
       setMockCursorPosition(3, 2);
       act(() => {

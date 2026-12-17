@@ -1,6 +1,8 @@
 export interface ReadOnlyTabLike {
+  paged?: unknown;
   readOnly?: boolean;
   gitDiff?: unknown;
+  clipboardDiff?: unknown;
 }
 
 /** Tooltip / Monaco message displayed when attempting to edit a locked tab. */
@@ -9,18 +11,18 @@ export const READ_ONLY_EDITOR_MESSAGE = 'Cannot edit in read-only mode';
 /**
  * Returns true when a tab is locked against edits — either because the user
  * enabled Read-only mode on the tab or because it is an inherently read-only
- * Git diff tab.
+ * diff or paged file tab.
  */
 export function isTabReadOnly(tab: ReadOnlyTabLike | null | undefined): boolean {
-  return Boolean(tab?.readOnly || tab?.gitDiff);
+  return Boolean(tab?.readOnly || tab?.gitDiff || tab?.clipboardDiff || tab?.paged);
 }
 
 /**
  * Returns true when Read-only mode can be toggled on the tab.
- * Git diff tabs are permanently read-only and cannot be unlocked.
+ * Diffs and paged files are permanently read-only.
  */
-export function canToggleReadOnly(tab: Pick<ReadOnlyTabLike, 'gitDiff'> | null | undefined): boolean {
-  return Boolean(tab && !tab.gitDiff);
+export function canToggleReadOnly(tab: ReadOnlyTabLike | null | undefined): boolean {
+  return Boolean(tab && !tab.paged && !tab.gitDiff && !('clipboardDiff' in tab));
 }
 
 /**

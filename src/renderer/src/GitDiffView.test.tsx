@@ -88,4 +88,27 @@ describe('GitDiffView', () => {
     render(<GitDiffView target={target} colors={defaultDark} isLightTheme={false} />);
     expect((await screen.findByTestId('git-diff-error')).textContent).toBe('boom');
   });
+
+  it('renders transient clipboard text read-only without calling Git', async () => {
+    render(
+      <GitDiffView
+        directDiff={{
+          original: 'from clipboard',
+          modified: 'from document',
+          originalLabel: 'Clipboard',
+          modifiedLabel: 'notes.txt',
+          language: 'plaintext',
+        }}
+        colors={defaultDark}
+        isLightTheme={false}
+      />,
+    );
+    await screen.findByTestId('mock-diff-editor');
+    expect(getGitDiff).not.toHaveBeenCalled();
+    expect(screen.getByTitle('Read-only comparison')).toBeTruthy();
+    expect(screen.queryByTestId('git-diff-refresh')).toBeNull();
+    expect(diffProps.at(-1)!.original).toBe('from clipboard');
+    expect(diffProps.at(-1)!.modified).toBe('from document');
+    expect(diffProps.at(-1)!.options.readOnly).toBe(true);
+  });
 });

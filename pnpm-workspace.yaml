@@ -6,7 +6,11 @@ allowBuilds:
   sharp: true
 
 overrides:
-  dompurify: ^3.4.17
+  cross-spawn: ^7.1.1
+  dompurify: ^3.5.0
+  # node-gyp 12's streaming extractor is incompatible with tar 8.
+  '@electron/rebuild>node-gyp': ^13.2.0
+  app-builder-lib>tar: ^8.0.2
 
 auditConfig:
   ignoreGhsas:

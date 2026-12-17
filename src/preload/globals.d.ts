@@ -1,4 +1,7 @@
 import type { EncodingKind } from '../shared/encodings';
+import type { SessionData } from '../shared/session';
+import type { LogChunk, LogCursor } from '../shared/log';
+import type { WorkspaceList, WorkspaceRequest } from '../shared/workspaces';
 import type { EditorPreferences } from '../shared/editorPreferences';
 import type { EditorLayoutState, ExpandedFoldersByRoot, TabViewState } from '../shared/layout';
 import type { SidebarPanelId, SidebarPanelVisibility } from '../shared/sidebarPanels';
@@ -44,6 +47,8 @@ declare global {
       openFileDialog: () => Promise<OpenedFile[] | null>;
       /** Reads one bounded page of an unchanged large file. */
       readLargePage: (filePath: string, file: PagedFile, index: number) => Promise<FilePage>;
+      /** Read the newest bounded log tail, or continue from a previously returned byte cursor. */
+      readLogChunk: (filePath: string, cursor?: LogCursor) => Promise<LogChunk>;
       saveFileDialog: (
         filePath: string | null,
         content: string,
@@ -85,6 +90,8 @@ declare global {
       ) => void;
       onExternalFileDelete: (callback: (data: { filePath: string }) => void) => void;
 
+      /** Manage named sessions. Switching commits the outgoing snapshot before changing the active workspace. */
+      manageWorkspaces: (request: WorkspaceRequest) => Promise<WorkspaceList>;
       saveSession: (session: {
         activeTabId: string | null;
         tabs: Array<{
@@ -114,20 +121,8 @@ declare global {
           viewState?: TabViewState;
         }>;
       }) => boolean;
-      loadSession: () => Promise<{
-        activeTabId: string | null;
-        tabs: Array<{
-          id: string;
-          title: string;
-          filePath: string | null;
-          content: string;
-          isDirty: boolean;
-          eol?: 'LF' | 'CRLF';
-          encoding?: EncodingKind;
-          readOnly?: boolean;
-          viewState?: TabViewState;
-        }>;
-      } | null>;
+      /** Recovery warnings indicate a partial restore; do not overwrite the original session. */
+      loadSession: () => Promise<SessionData | null>;
 
       loadSettings: () => Promise<{
         sessionDir: string | null;

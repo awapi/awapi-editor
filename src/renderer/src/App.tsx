@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import Editor, * as MonacoReact from '@monaco-editor/react';
 import { AlignLeft, Braces, Clipboard, Columns2, ListTree, Lock, LockOpen, Minimize2, Quote, RemoveFormatting, ArrowDownAZ, SquareTerminal, X } from 'lucide-react';
 import './WorkspaceTools.css';
+import WorkspacePicker from './WorkspacePicker';
 import { useTheme } from './theme/ThemeContext';
 import { useSessionPersistence, loadSession, SessionTab } from './useSessionPersistence';
 import LanguageSelector from './LanguageSelector';
@@ -69,6 +70,8 @@ import type { GitTarget } from './gitMenu';
 import { clearPreviewScroll } from './usePreviewScrollRestore';
 import JsonView, { type JsonViewMode } from './JsonView';
 import LargeFileView from './LargeFileView';
+import LogViewer from './LogViewer';
+import { buttonStyle } from './buttonStyle';
 import { REDUCED_FILE_BYTES, type PagedFile } from '../../shared/largeFile';
 import type { OpenedFile } from '../../preload/globals';
 import {
@@ -128,7 +131,8 @@ interface Tab {
   imageViewMode?: 'preview' | 'code';
   /** Optional file size in bytes as reported when opened from disk. */
   byteSize?: number;
-  paged?: PagedFile;
+  /** Both disk-backed viewers exclude partial content from edits, saves and full-file watches. */
+  paged?: PagedFile | { kind: 'log' };
   /** Incremented when the file is updated on disk so image views reload fresh. */
   reloadToken?: number;
   /** True when opened via a single-click in the File Explorer (italic title; replaced by the next single-clicked file until pinned). */
@@ -150,6 +154,15 @@ interface Tab {
 }
 
 const App: React.FC = () => {
+  const terminals = useTerminalSessions(isPopoutMode ? null : undefined);
+  const [workspaceKey, setWorkspaceKey] = useState(0);
+  return <WorkspaceEditor key={workspaceKey} terminals={terminals} onSwitch={() => setWorkspaceKey(key => key + 1)} />;
+};
+
+const WorkspaceEditor: React.FC<{
+  terminals: ReturnType<typeof useTerminalSessions>;
+  onSwitch: () => void;
+}> = ({ terminals, onSwitch }) => {
   const { currentTheme, colors, importThemeFromMain } = useTheme();
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [clipboardDiffStatus, setClipboardDiffStatus] = useState<string | null>(null);
@@ -271,14 +284,14 @@ const App: React.FC = () => {
     setSelectionSummary({ lines: 0, chars: 0 });
   }, []);
 
-  const addNewTab = () => {
+  const addNewTab = (content = '', title = 'Untitled') => {
     const id = `tab-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
     const newTab: Tab = {
       id,
-      title: 'Untitled',
+      title,
       filePath: null,
-      content: '',
-      isDirty: false,
+      content,
+      isDirty: content !== '',
       savedContent: '',
       eol: 'LF',
       encoding: DEFAULT_ENCODING,
@@ -383,7 +396,6 @@ const App: React.FC = () => {
   secondaryTabIdRef.current = secondaryTabId;
 
   // Integrated terminal (main window only; pop-outs are single-file views).
-  const terminals = useTerminalSessions(isPopoutMode ? null : undefined);
   const activeFilePath = tabs.find(t => t.id === activeTabId)?.filePath ?? null;
   const terminalCwdForNew = explorerFolderPath ?? activeFilePath;
   const terminalCwdForNewRef = React.useRef<string | null>(terminalCwdForNew);
@@ -483,7 +495,9 @@ const App: React.FC = () => {
   // Git and clipboard diff tabs are transient views and are not restored on the next launch.
   const persistedTabs = React.useMemo(() => tabs.filter(t => !t.gitDiff && !t.clipboardDiff), [tabs]);
   const persistedActiveTabId = persistedTabs.some(t => t.id === activeTabId) ? activeTabId : (persistedTabs[0]?.id ?? null);
-  useSessionPersistence(persistedTabs, persistedActiveTabId, !isPopoutMode, {
+  const [sessionReady, setSessionReady] = useState(false);
+  const [sessionWarning, setSessionWarning] = useState<string | null>(null);
+  const { failed: backupFailed, switchWorkspace } = useSessionPersistence(persistedTabs, persistedActiveTabId, sessionReady, {
     getTabViewState,
     viewStateVersion,
   });
@@ -880,7 +894,7 @@ const App: React.FC = () => {
             (!isDirectory && normTab === normDeleted) ||
             (isDirectory && normTab.startsWith(normDeleted + '/'))
           ) {
-            return { ...t, isDirty: true, savedContent: undefined };
+            return t.paged ? t : { ...t, isDirty: true, savedContent: undefined };
           }
           return t;
         }),
@@ -923,15 +937,17 @@ const App: React.FC = () => {
       (async () => {
         const w = window as any;
         let sessionRestored = false;
+        const warnings: string[] = [];
         let restoredTabIds: string[] = [];
         let restoredActiveId: string | null = null;
 
         if (w.electronAPI) {
           try {
             const session = await loadSession();
+            if (session?.recoveryWarning) warnings.push(session.recoveryWarning);
             if (session && session.tabs.length > 0) {
               // Re-read clean saved files from disk so we always get fresh content
-              const restoredTabs = await Promise.all(
+              const results = await Promise.all(
                 session.tabs.map(async (saved: SessionTab) => {
                   const savedViewState = sanitizeTabViewState(saved.viewState);
                   if (savedViewState) {
@@ -952,9 +968,12 @@ const App: React.FC = () => {
                           ...(savedViewState ? { viewState: savedViewState } : {}),
                         };
                       }
-                    } catch {
-                      // File no longer exists – fall through and use stored content
+                    } catch (error) {
+                      console.error('Failed to reopen file:', error);
                     }
+                    warnings.push(`Could not reopen ${saved.filePath}.`);
+                    if (!saved.content) return null;
+                    return { ...saved, filePath: null, isDirty: true };
                   }
                   return {
                     ...saved,
@@ -964,6 +983,7 @@ const App: React.FC = () => {
                   };
                 })
               );
+              const restoredTabs = results.filter(tab => tab !== null);
               setTabs(restoredTabs);
               const validActiveId = session.activeTabId && restoredTabs.some((t: SessionTab) => t.id === session.activeTabId)
                 ? session.activeTabId
@@ -971,16 +991,19 @@ const App: React.FC = () => {
               setActiveTabId(validActiveId);
               restoredTabIds = restoredTabs.map((t: SessionTab) => t.id);
               restoredActiveId = validActiveId;
-              sessionRestored = true;
+              sessionRestored = restoredTabs.length > 0;
             }
           } catch (e) {
             console.error('Failed to restore session:', e);
+            warnings.push('Could not load the previous session.');
           }
         }
 
         if (!sessionRestored) {
           addNewTab();
         }
+        if (warnings.length) setSessionWarning(warnings.join(' '));
+        else setSessionReady(true);
 
         // Restore persisted File Explorer folder, visibility, width, expanded folders, favorite folders, and split layout
         if (w.electronAPI?.loadSettings) {
@@ -1952,7 +1975,8 @@ const App: React.FC = () => {
   };
 
   const activeTab = tabs.find(t => t.id === activeTabId);
-  const reduced = (activeTab?.byteSize ?? 0) >= REDUCED_FILE_BYTES &&
+  const logMode = !!activeTab?.paged && 'kind' in activeTab.paged;
+  const reduced = logMode || (activeTab?.byteSize ?? 0) >= REDUCED_FILE_BYTES &&
     !isRasterImagePath(activeTab?.filePath ?? activeTab?.title ?? '');
   const reducedPreferences = { ...editorPrefs, minimap: false, wordWrap: false };
   const activeTextMetrics = React.useMemo(() => {
@@ -2996,6 +3020,12 @@ const App: React.FC = () => {
         data-testid="tab-bar"
         style={{ display: 'flex', backgroundColor: colors.tabBackground, flexShrink: 0 }}
       >
+        {typeof window.electronAPI?.manageWorkspaces === 'function' && (
+          <WorkspacePicker ready={sessionReady && sidebarPanelsReady} onSwitch={async (from, id) => {
+            await switchWorkspace(from, id);
+            onSwitch();
+          }} />
+        )}
         {/* Scrollable tab strip. minWidth:0 is required so this flex child can
             shrink below its content width instead of pushing siblings off-screen. */}
         <div
@@ -3076,7 +3106,7 @@ const App: React.FC = () => {
             data-testid="add-tab-button"
             title="New Tab (Ctrl+N)"
             aria-label="New Tab"
-            onClick={addNewTab}
+            onClick={() => addNewTab()}
             style={{ padding: '8px', cursor: 'pointer', color: colors.foreground, display: 'flex', alignItems: 'center', flexShrink: 0 }}
           >
             +
@@ -3086,11 +3116,19 @@ const App: React.FC = () => {
             data-testid="tab-bar-spacer"
             title="Double-click to create a new tab"
             style={{ flexGrow: 1, minWidth: '24px' }}
-            onDoubleClick={addNewTab}
+            onDoubleClick={() => addNewTab()}
           />
         </div>
         {/* Action group: pinned to the right, never scrolls with tabs. */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px', paddingRight: '8px', flexShrink: 0 }}>
+          {activeTab?.filePath && !logMode && !activeTab.gitDiff && !isRasterImagePath(activeTab.filePath) && (
+            <button style={{ ...buttonStyle(colors), padding: '4px 8px', fontSize: '12px' }}
+              disabled={activeTab.isDirty}
+              title={activeTab.isDirty ? 'Save changes before following this file' : 'Follow this file in a read-only log viewer'}
+              onClick={() => setTabs(prev => prev.map(tab => tab.id === activeTab.id && !tab.isDirty
+                ? { ...tab, paged: { kind: 'log' }, content: '', savedContent: undefined, isPreview: false }
+                : tab))}>Log viewer</button>
+          )}
           <button
             data-testid="explorer-toggle"
             aria-label={sidebarShown ? 'Hide File Explorer' : 'Show File Explorer'}
@@ -3412,6 +3450,13 @@ const App: React.FC = () => {
       )}
 
       {/* Editor Area */}
+      {(sessionWarning || backupFailed) && (
+        <div role="alert" style={{ padding: '6px 8px', color: colors.foreground, overflowWrap: 'anywhere' }}>
+          {sessionWarning
+            ? `${sessionWarning} Session backups paused to protect the originals. Save your work separately and check the backup folder before restarting.`
+            : 'Session backup failed. Save your work separately and check the backup folder and available space.'}
+        </div>
+      )}
       {clipboardDiffStatus && (
         <div
           data-testid="clipboard-diff-status"
@@ -3435,7 +3480,20 @@ const App: React.FC = () => {
       )}
       <div style={{ flexGrow: 1, minWidth: 0, minHeight: 0, overflow: 'hidden', backgroundColor: activeTab ? surfaceBgFor(activeTab.themeOverride) : undefined }}>
         {activeTab ? (
-          activeTab.paged && activeTab.filePath ? (
+          activeTab.paged && 'kind' in activeTab.paged && activeTab.filePath ? (
+            <LogViewer key={activeTab.id + activeTab.filePath} path={activeTab.filePath}
+              encoding={activeTab.encoding ?? DEFAULT_ENCODING} findRequest={previewFindRequest}
+              onExtract={isPopoutMode ? undefined : text => addNewTab(text, `Matches - ${activeTab.title}.txt`)}
+              onExit={async () => {
+                if (!activeTab.filePath) throw new Error('Log path unavailable.');
+                const file = await window.electronAPI.readFile(activeTab.filePath, { encoding: activeTab.encoding });
+                if (!file) throw new Error('Could not reopen the file. Check that it is available.');
+                setTabs(prev => prev.map(tab => tab.id === activeTab.id && tab.filePath === activeTab.filePath && tab.paged === activeTab.paged ? {
+                  ...tab, paged: file.paged, byteSize: file.byteSize, content: file.content,
+                  savedContent: file.content, encoding: file.encoding, eol: file.eol,
+                } : tab));
+              }} />
+          ) : activeTab.paged && !('kind' in activeTab.paged) && activeTab.filePath ? (
             <LargeFileView key={activeTab.filePath} path={activeTab.filePath} file={activeTab.paged} findRequest={previewFindRequest} />
           ) : activeTab.clipboardDiff ? (
             <div
@@ -4406,7 +4464,7 @@ const App: React.FC = () => {
           }}
         >
           {activeTab?.paged ? (
-            <span>Large file · Read-only</span>
+            <span>{logMode ? 'Log viewer' : 'Large file'} · Read-only</span>
           ) : activeTab && isActiveTabImagePreview ? (
             <>
               <span data-testid="status-image-format">

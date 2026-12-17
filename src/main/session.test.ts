@@ -28,7 +28,7 @@ vi.mock('fs', () => ({
   existsSync: (p: string) => files.has(p) || dirs.has(p),
   readFileSync: (p: string) => {
     const content = files.get(p);
-    if (content === undefined) throw new Error(`ENOENT: ${p}`);
+    if (content === undefined) throw Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' });
     return content;
   },
   writeFileSync: (p: string, data: string) => {
@@ -37,11 +37,12 @@ vi.mock('fs', () => ({
   mkdirSync: (p: string) => {
     dirs.add(p);
   },
-  readdirSync: () => [],
+  readdirSync: (dir: string) => [...files.keys()].filter(p => p.startsWith(`${dir}/`)).map(p => p.slice(dir.length + 1)),
   unlinkSync: (p: string) => {
     files.delete(p);
   },
   renameSync: (oldP: string, newP: string) => {
+    if (newP === blockedPath) throw new Error('ENOSPC');
     const val = files.get(oldP);
     if (val !== undefined) {
       files.set(newP, val);
@@ -57,6 +58,7 @@ import {
   saveAppSettings,
   saveSession,
   loadSession,
+  manageWorkspaces,
   pickOpenPaths,
   pickSavePath,
   parseSaveDialogOptions,
@@ -72,12 +74,111 @@ import {
   clearRecentFolders,
 } from './session';
 
+let blockedPath = '';
 describe('session settings and recent files', () => {
   beforeEach(() => {
     files.clear();
+    blockedPath = '';
     dirs.clear();
     dirs.add('/mock-userdata');
     dirs.add('/mock-docs');
+  });
+
+  const root = '/mock-docs/AwapiEditor/Backups/session';
+  const path = `${root}/session.json`;
+  const draft = { id: 'a', title: 'note', content: 'draft', filePath: null, isDirty: true };
+
+  it('round-trips independent drafts, active editors, folders and splits across named workspaces', () => {
+    const layout = { viewMode: 'split' as const, secondaryTabId: 'a', splitRatio: 0.37 };
+    saveAppSettings({ theme: 'light', explorerFolderPath: '/one', favoriteFolders: ['/one'], explorerVisible: true, editorLayout: layout });
+    const session = { activeTabId: 'b', tabs: [draft, { ...draft, id: 'b', content: 'second' }] };
+    const { activeId, items } = manageWorkspaces({ action: 'create', name: ' Next ' });
+    const next = items[1].id;
+    expect(items[1].name).toBe('Next');
+    manageWorkspaces({ action: 'switch', from: activeId, id: next, session });
+    expect(loadSession()).toBeNull();
+    expect(loadAppSettings()).toMatchObject({ theme: 'light', explorerFolderPath: null, favoriteFolders: [], editorLayout: { viewMode: 'single' } });
+    saveAppSettings({ explorerFolderPath: '/two' });
+    const second = { activeTabId: 'a', tabs: [{ ...draft, content: 'unrelated' }] };
+    manageWorkspaces({ action: 'switch', from: next, id: activeId, session: second });
+    expect(loadSession()).toEqual(session);
+    expect(loadAppSettings()).toMatchObject({ explorerFolderPath: '/one', favoriteFolders: ['/one'], editorLayout: layout });
+    manageWorkspaces({ action: 'rename', id: next, name: 'Renamed' });
+    manageWorkspaces({ action: 'switch', from: activeId, id: next, session });
+    expect(loadSession()).toEqual(second);
+    expect(loadAppSettings().explorerFolderPath).toBe('/two');
+    expect(manageWorkspaces({ action: 'list' })).toMatchObject({ activeId: next, items: [{ name: 'Default' }, { name: 'Renamed' }] });
+  });
+
+  it('rejects invalid names and active deletion, removing only the inactive entry', () => {
+    const { activeId, items } = manageWorkspaces({ action: 'create', name: 'Next' });
+    expect(() => manageWorkspaces({ action: 'create', name: ' next ' })).toThrow(/already/);
+    expect(() => manageWorkspaces({ action: 'rename', id: activeId, name: '  ' })).toThrow(/name/);
+    expect(() => manageWorkspaces({ action: 'delete', id: activeId })).toThrow(/Switch/);
+    files.set('/source.txt', 'on disk');
+    manageWorkspaces({ action: 'switch', from: activeId, id: items[1].id,
+      session: { activeTabId: 'a', tabs: [{ ...draft, filePath: '/source.txt' }] } });
+    const before = files.get(path);
+    expect(manageWorkspaces({ action: 'delete', id: activeId }).items).toEqual([items[1]]);
+    expect(files.get('/source.txt')).toBe('on disk');
+    expect(files.get(path)).toBe(before);
+  });
+
+  it('does not change workspaces when a backup or settings commit fails', () => {
+    const { activeId, items } = manageWorkspaces({ action: 'create', name: 'Next' });
+    for (const blocked of [path, '/mock-userdata/settings.json']) {
+      blockedPath = blocked;
+      expect(() => manageWorkspaces({ action: 'switch', from: activeId, id: items[1].id,
+        session: { activeTabId: 'a', tabs: [draft] } })).toThrow();
+      expect(manageWorkspaces({ action: 'list' }).activeId).toBe(activeId);
+    }
+  });
+
+  it('keeps the committed snapshot through interrupted publication and restores intentional empty edits', () => {
+    expect(saveSession({ tabs: [draft] })).toBe(true);
+    blockedPath = path;
+    expect(saveSession({ tabs: [{ ...draft, content: 'partial' }] })).toBe(false);
+    dirs.add(`${root}/unsaved`);
+    expect(loadSession()).toMatchObject({
+      tabs: [draft, { content: 'partial', filePath: null, isDirty: true }],
+      recoveryWarning: expect.stringContaining('interrupted'),
+    });
+    blockedPath = '';
+    expect(saveSession({ tabs: [{ ...draft, content: '' }] })).toBe(true);
+    expect(loadSession()?.tabs[0].content).toBe('');
+  });
+
+  it('retains unchanged drafts and only removes superseded managed files after a commit', () => {
+    const other = `${root}/unsaved/other.txt`;
+    files.set(other, 'original');
+    saveSession({ tabs: [draft] });
+    const original = [...files.keys()].find(key => files.get(key) === draft.content)!;
+    saveSession({ tabs: [draft] });
+    expect(files.get(original)).toBe('draft');
+    saveSession({ tabs: [] });
+    expect(files.has(original)).toBe(false);
+    expect(files.get(other)).toBe('original');
+  });
+
+  it('uses mirrored metadata after corruption without modifying the originals', () => {
+    const clean = { ...draft, id: 'b', filePath: '/file', content: '', isDirty: false };
+    saveSession({ tabs: [draft, clean], activeTabId: 'b' });
+    files.set(path, '{');
+    expect(loadSession()).toMatchObject({ tabs: [draft, clean], activeTabId: 'b', recoveryWarning: expect.stringContaining('backup') });
+    expect(files.get(path)).toBe('{');
+  });
+
+  it('salvages orphaned v0.5.6 text without associating it with a source file', () => {
+    dirs.add(`${root}/unsaved`);
+    files.set(path, 'broken');
+    files.set(`${root}/unsaved/a.txt`, 'notes');
+    expect(loadSession()?.tabs).toMatchObject([{ content: 'notes', filePath: null, isDirty: true }]);
+  });
+
+  it('keeps valid legacy tabs alongside invalid rows and missing drafts', () => {
+    files.set(path, JSON.stringify({ tabs: [null, draft, { ...draft, id: 'b' }], activeTabId: 'b' }));
+    files.set(`${root}/unsaved/a.txt`, 'draft');
+    expect(loadSession()).toMatchObject({ tabs: [draft], activeTabId: 'a', recoveryWarning: expect.stringContaining('Missing draft') });
   });
 
   it('shares the selected directory between open dialogs and preserves it on cancel', async () => {
@@ -387,7 +488,7 @@ describe('session settings and recent files', () => {
     });
     expect(saved).toBe(true);
 
-    const restored = loadSession();
+    const restored = loadSession()!;
     expect(restored.activeTabId).toBe('tab-1');
     expect(restored.tabs[0].viewState).toEqual({ line: 18, column: 7, scrollTop: 320, scrollLeft: 12 });
     expect(restored.tabs[1].viewState).toBeUndefined();
@@ -418,7 +519,7 @@ describe('session settings and recent files', () => {
     });
     expect(saved).toBe(true);
 
-    const restored = loadSession();
+    const restored = loadSession()!;
     expect(restored.tabs[0].readOnly).toBe(true);
     expect(restored.tabs[1].readOnly).toBeUndefined();
   });

@@ -22,6 +22,8 @@ import { basename, dirname, isAbsolute, join, relative } from 'path';
 import { pathToFileURL } from 'url';
 import * as fs from 'fs';
 import { inspectPagedFile, readLargePage } from './largeFile';
+import { readLogChunk } from './log';
+import type { LogCursor } from '../shared/log';
 import type { PagedFile } from '../shared/largeFile';
 import { spawn, execFile } from 'child_process';
 import { checkForUpdates } from './updater';
@@ -142,6 +144,7 @@ import {
   getDefaultBackupDir,
   saveSession,
   loadSession,
+  manageWorkspaces,
   getRecentFiles,
   pickOpenPaths,
   parseSaveDialogOptions,
@@ -593,6 +596,9 @@ function readTargetFileForTab(fp: string, explicitEncoding?: EncodingKind) {
 ipcMain.handle('file:readLargePage', (_event, filePath: string, file: PagedFile, index: number) =>
   readLargePage(filePath, file, index));
 
+ipcMain.handle('file:readLogChunk', (_event, filePath: string, cursor?: LogCursor) =>
+  readLogChunk(filePath, cursor));
+
 ipcMain.handle('dialog:openFile', async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
   if (!win) return null;
@@ -638,7 +644,7 @@ ipcMain.handle('file:read', async (_, filePath: string, rawOptions?: unknown) =>
 // AppSettings interface and settings functions are now imported from ./session
 
 // ── Session persistence ──────────────────────────────────────────────────────
-// Session handlers use folder-based structure: session/session.json + session/unsaved/{tabId}.txt
+// Session metadata references immutable drafts under session/unsaved/.
 ipcMain.handle('session:save', async (_, sessionData: unknown) => {
   return saveSession(sessionData);
 });
@@ -649,6 +655,12 @@ ipcMain.on('session:saveSync', (event, sessionData: unknown) => {
 
 ipcMain.handle('session:load', async () => {
   return loadSession();
+});
+
+ipcMain.handle('workspace:manage', (event, request: import('../shared/workspaces').WorkspaceRequest) => {
+  if (event.sender !== mainWindow?.webContents) throw new Error('Use the main editor to manage workspaces.');
+  if (request.action === 'switch' && popoutWindowIds.size) throw new Error('Close pop-out editors before switching workspaces.');
+  return manageWorkspaces(request);
 });
 
 // ── Settings IPC ──────────────────────────────────────────────────────────────

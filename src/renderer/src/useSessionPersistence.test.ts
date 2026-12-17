@@ -233,6 +233,26 @@ describe('useSessionPersistence', () => {
     });
   });
 
+  it.each(['false', 'rejection'])('reports save failure (%s) and retries on close', async mode => {
+    if (mode === 'false') mockSaveSession.mockResolvedValueOnce(false);
+    else mockSaveSession.mockRejectedValueOnce(new Error('offline'));
+    const sync = vi.fn().mockReturnValue(true);
+    window.electronAPI.saveSessionSync = sync;
+    const { result } = renderHook(() => useSessionPersistence(initialTabs, '1'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    expect(result.current.failed).toBe(true);
+    act(() => { window.dispatchEvent(new Event('beforeunload')); });
+    expect(sync).toHaveBeenCalledOnce();
+    expect(result.current.failed).toBe(false);
+  });
+
+  it('resumes normal backups after an unsuccessful workspace switch', async () => {
+    window.electronAPI.manageWorkspaces = vi.fn().mockRejectedValue(new Error('no space'));
+    const { result } = renderHook(() => useSessionPersistence(initialTabs, '1'));
+    await act(async () => { await expect(result.current.switchWorkspace('a', 'b')).rejects.toThrow('no space'); });
+    expect(mockSaveSession).toHaveBeenCalledWith({ tabs: initialTabs, activeTabId: '1' });
+  });
+
   it('does not wipe session on unmount before initial tabs are loaded', () => {
     const { unmount } = renderHook(() => useSessionPersistence([], null, true));
     unmount();
@@ -265,12 +285,11 @@ describe('loadSession', () => {
     expect(result).toBeNull();
   });
 
-  it('returns null when IPC throws', async () => {
+  it('distinguishes failed IPC from an absent session', async () => {
     (window as any).electronAPI = {
       loadSession: vi.fn().mockRejectedValue(new Error('IPC error')),
     };
 
-    const result = await loadSession();
-    expect(result).toBeNull();
+    await expect(loadSession()).rejects.toThrow('IPC error');
   });
 });

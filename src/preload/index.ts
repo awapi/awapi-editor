@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { EncodingKind } from '../shared/encodings';
+import type { WorkspaceList, WorkspaceRequest } from '../shared/workspaces';
 import type { FilePage, PagedFile } from '../shared/largeFile';
+import type { LogChunk, LogCursor } from '../shared/log';
 import type { OpenedFile } from './globals';
 import type { PtyCreateOptions, PtyCreateResult, PtyDataEvent, PtyExitEvent, TerminalChoices } from '../shared/terminal';
 import type { DiagramOpenRequest, DiagramRef, DiagramSyncRequest, DiagramWindowData } from '../shared/diagram';
@@ -36,6 +38,8 @@ export const electronAPI = {
   /** The main process validates size, timestamp and page bounds before reading. */
   readLargePage: (filePath: string, file: PagedFile, index: number) =>
     ipcRenderer.invoke('file:readLargePage', filePath, file, index) as Promise<FilePage>,
+  readLogChunk: (filePath: string, cursor?: LogCursor): Promise<LogChunk> =>
+    ipcRenderer.invoke('file:readLogChunk', filePath, cursor),
   saveFileDialog: (
     filePath: string | null,
     content: string,
@@ -57,8 +61,9 @@ export const electronAPI = {
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
 
   saveSession: (session: unknown) => ipcRenderer.invoke('session:save', session),
+  manageWorkspaces: (request: WorkspaceRequest): Promise<WorkspaceList> => ipcRenderer.invoke('workspace:manage', request),
   saveSessionSync: (session: unknown): boolean => ipcRenderer.sendSync('session:saveSync', session),
-  loadSession: () => ipcRenderer.invoke('session:load'),
+  loadSession: (): Promise<import('../shared/session').SessionData | null> => ipcRenderer.invoke('session:load'),
 
   loadSettings: () => ipcRenderer.invoke('settings:load'),
   saveSettings: (settings: unknown) => ipcRenderer.invoke('settings:save', settings),

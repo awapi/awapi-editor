@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useTheme } from './theme/ThemeContext';
+import { buttonStyle } from './buttonStyle';
 import type { ThemeType, ThemeColors } from './theme/ThemeContext';
 import type { TerminalChoice, TerminalChoices, TerminalPreference } from '../../shared/terminal';
 import {
@@ -468,17 +469,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, initialT
     userSelect: 'text',
   };
 
-  const btnStyle = (primary = false): React.CSSProperties => ({
-    padding: '6px 14px',
-    borderRadius: '4px',
-    border: `1px solid ${colors.tabBorder}`,
-    backgroundColor: primary ? colors.tabBorder : colors.tabBackground,
-    color: primary ? '#fff' : colors.foreground,
-    cursor: 'pointer',
-    fontSize: '13px',
-    flexShrink: 0,
-    whiteSpace: 'nowrap',
-  });
+  const btnStyle = (primary = false) => buttonStyle(colors, primary);
 
   const groupCardStyle: React.CSSProperties = {
     border: `1px solid ${colors.tabHover}`,

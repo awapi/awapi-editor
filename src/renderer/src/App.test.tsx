@@ -549,6 +549,88 @@ describe('Editor Core Tests', () => {
     await waitFor(() => expect(screen.getByTestId('status-total-characters').textContent).toBe('Chars 11'));
   });
 
+  it('switches with the latest edit and restores the target without flushing the old session over it', async () => {
+    const api = window.electronAPI;
+    const items = [{ id: 'a', name: 'First' }, { id: 'b', name: 'Second' }];
+    let activeId = 'a';
+    api.manageWorkspaces = vi.fn(async request => {
+      if (request.action === 'switch') activeId = request.id;
+      return { activeId, items };
+    });
+    api.loadSession = vi.fn(async () => ({
+      activeTabId: activeId,
+      tabs: [{ id: activeId, title: `${activeId}.txt`, filePath: null, isDirty: true, content: 'initial' }],
+    }));
+    api.saveSessionSync = vi.fn().mockReturnValue(true);
+    render(<ThemeProvider><App /></ThemeProvider>);
+    await screen.findByLabelText('Close a.txt');
+    act(() => { capturedEditorOnChange?.('last edit'); });
+    fireEvent.click(screen.getByLabelText('Manage workspaces'));
+    fireEvent.click(await screen.findByText('Second'));
+    await screen.findByLabelText('Close b.txt');
+    expect(api.manageWorkspaces).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'switch', id: 'b', from: 'a',
+      session: expect.objectContaining({ activeTabId: 'a', tabs: [expect.objectContaining({ content: 'last edit' })] }),
+    }));
+    expect(screen.queryByLabelText('Close a.txt')).toBeNull();
+    expect(api.saveSessionSync).not.toHaveBeenCalled();
+  });
+
+  it('keeps drafts active instead of opening missing files as blank and protects the original session', async () => {
+    const api = window.electronAPI;
+    api.loadSession = vi.fn().mockResolvedValue({ activeTabId: 'gone', tabs: [
+      { id: 'gone', filePath: '/gone.txt', title: 'gone.txt', content: '', isDirty: false },
+      { id: 'ok', filePath: null, title: 'draft.txt', content: 'notes', isDirty: true },
+    ] });
+    api.readFile = vi.fn().mockResolvedValue(null);
+    const { unmount } = render(<ThemeProvider><App /></ThemeProvider>);
+    expect((await screen.findByRole('alert')).textContent).toContain('Could not reopen /gone.txt');
+    expect(screen.getByLabelText('Close draft.txt')).toBeTruthy();
+    expect(screen.queryByLabelText('Close gone.txt')).toBeNull();
+    unmount();
+    expect(api.saveSession).not.toHaveBeenCalled();
+  });
+
+  it('does not write a blank session while waiting for restore or after a failed load', async () => {
+    const api = window.electronAPI;
+    let rejectLoad!: (error: Error) => void;
+    api.loadSession = vi.fn(() => new Promise<never>((_, reject) => { rejectLoad = reject; }));
+    const { unmount } = render(<ThemeProvider><App /></ThemeProvider>);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 850)); });
+    expect(api.saveSession).not.toHaveBeenCalled();
+    rejectLoad(new Error('unavailable'));
+    expect((await screen.findByRole('alert')).textContent).toContain('Session backups paused');
+    unmount();
+    expect(api.saveSession).not.toHaveBeenCalled();
+  });
+
+  it('follows logs without full-file watching, protects the source and extracts to an independent tab', async () => {
+    const api = window.electronAPI;
+    const tab = { id: 'log', title: 'app.log', filePath: '/app.log', isDirty: false, content: '' };
+    api.loadSession = vi.fn().mockResolvedValue({ tabs: [tab], activeTabId: tab.id });
+    api.readFile = vi.fn().mockResolvedValue({ ...tab, content: 'disk text', eol: 'LF' });
+    api.readLogChunk = vi.fn().mockResolvedValue({
+      cursor: { identity: '1', offset: 9, checkpoint: '' }, bytes: new TextEncoder().encode('INFO line'), clipped: false,
+    });
+    api.saveFileDialog = vi.fn();
+    render(<ThemeProvider><App /></ThemeProvider>);
+    fireEvent.click(await screen.findByText('Log viewer'));
+    await screen.findByText('INFO line');
+    expect(api.syncWatchedFiles).toHaveBeenLastCalledWith([]);
+    await act(async () => {
+      for (const listener of [api.onSaveFile, api.onSaveAsFile, api.onSaveAllFiles]) {
+        await vi.mocked(listener).mock.calls[0][0]();
+      }
+    });
+    expect(api.saveFileDialog).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Extract matches'));
+    expect(screen.getByLabelText('Close Matches - app.log.txt')).toBeTruthy();
+    expect(capturedEditorPropsList.at(-1)?.value).toBe('INFO line');
+    fireEvent.click(screen.getByTestId('tab-title-log'));
+    fireEvent.click(await screen.findByText('Exit log viewer'));
+    await waitFor(() => expect(capturedEditorPropsList.at(-1)?.value).toBe('disk text'));
+  });
+
   it('restores a paged tab without giving any save or unlock command its partial contents', async () => {
     const api = window.electronAPI;
     const paged = { size: 1_000_000_000, mtimeMs: 1, encoding: 'utf-8' as const };

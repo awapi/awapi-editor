@@ -1,7 +1,9 @@
 import { app } from 'electron';
 import { dirname, join } from 'path';
 import * as fs from 'fs';
-import type { EncodingKind } from '../shared/encodings';
+import { isEncodingKind } from '../shared/encodings';
+import type { SessionData, SessionTab } from '../shared/session';
+import type { WorkspaceList, WorkspaceRequest } from '../shared/workspaces';
 import type { SidebarPanelVisibility } from '../shared/sidebarPanels';
 import {
   normalizeEditorPreferences,
@@ -17,13 +19,11 @@ import {
 } from '../shared/layout';
 import { sanitizeWindowState, type WindowState } from './windowState';
 
-/** Line-ending kinds supported by the editor. */
-type EolKind = 'LF' | 'CRLF';
-
 export const MAX_RECENT_FILES = 10;
 export const MAX_RECENT_FOLDERS = 10;
 
 export interface AppSettings {
+  workspaces?: { activeId: string; items: WorkspaceEntry[] };
   /** Custom directory where session folder is stored. null = use userData default. */
   sessionDir: string | null;
   /** Last selected theme ('dark' | 'light'). null/undefined = default dark. */
@@ -145,7 +145,82 @@ export function saveAppSettings(settings: Partial<AppSettings>): void {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  fs.writeFileSync(settingsFile, JSON.stringify(merged), 'utf-8');
+  publish(settingsFile, JSON.stringify(merged));
+}
+
+type WorkspaceLayout = Pick<AppSettings, 'explorerFolderPath' | 'explorerVisible' | 'favoriteFolders' |
+  'explorerWidth' | 'explorerExpandedFolders' | 'editorLayout' | 'sidebarPanels'>;
+
+interface WorkspaceEntry {
+  id: string;
+  name: string;
+  layout?: WorkspaceLayout;
+}
+
+function workspaceLayout(settings: WorkspaceLayout): WorkspaceLayout {
+  return {
+    explorerFolderPath: settings.explorerFolderPath ?? null,
+    explorerVisible: settings.explorerVisible ?? false,
+    favoriteFolders: settings.favoriteFolders ?? [],
+    explorerWidth: clampExplorerWidth(settings.explorerWidth),
+    explorerExpandedFolders: normalizeExpandedFoldersByRoot(settings.explorerExpandedFolders),
+    editorLayout: normalizeEditorLayout(settings.editorLayout),
+    sidebarPanels: settings.sidebarPanels ?? {},
+  };
+}
+
+function workspaceCatalog(settings: AppSettings) {
+  const catalog = settings.workspaces ?? { activeId: 'default', items: [{ id: 'default', name: 'Default' }] };
+  if (!Array.isArray(catalog.items) || !catalog.items.some(item => item.id === catalog.activeId) ||
+      catalog.items.some(item => typeof item.name !== 'string' ||
+        (item.id !== 'default' && !/^[a-f0-9-]{36}$/.test(item.id)))) {
+    throw new Error('Invalid workspace settings.');
+  }
+  return catalog;
+}
+
+export function manageWorkspaces(request: WorkspaceRequest): WorkspaceList {
+  const settings = loadAppSettings();
+  const catalog = workspaceCatalog(settings);
+  const { items } = catalog;
+  const target = 'id' in request ? items.find(item => item.id === request.id) : undefined;
+  if ('id' in request && !target) throw new Error('Workspace not found.');
+  let layout: WorkspaceLayout = {};
+  switch (request.action) {
+    case 'list':
+      break;
+    case 'create':
+    case 'rename': {
+      const name = typeof request.name === 'string' ? request.name.trim() : '';
+      if (!name || name.length > 80) throw new Error('Use a workspace name of 1–80 characters.');
+      if (items.some(item => item !== target && item.name.toLowerCase() === name.toLowerCase())) {
+        throw new Error('That workspace name is already in use.');
+      }
+      if (request.action === 'create') items.push({ id: crypto.randomUUID(), name });
+      else if (target) target.name = name;
+      break;
+    }
+    case 'delete':
+      if (!target || target.id === catalog.activeId) throw new Error('Switch to another workspace before deleting this one.');
+      // Only forget the entry. Never traverse a workspace's folders or delete recovery files.
+      items.splice(items.indexOf(target), 1);
+      break;
+    case 'switch': {
+      const current = items.find(item => item.id === catalog.activeId);
+      if (!current || !target || current.id !== request.from) throw new Error('The active workspace has changed.');
+      if (current === target) break;
+      if (!saveSession(request.session)) throw new Error('Could not back up the current workspace. Switch cancelled.');
+      current.layout = workspaceLayout(settings);
+      layout = workspaceLayout(target.layout ?? {});
+      delete target.layout;
+      catalog.activeId = target.id;
+      break;
+    }
+    default:
+      throw new Error('Invalid workspace action.');
+  }
+  if (request.action !== 'list') saveAppSettings({ workspaces: catalog, ...layout });
+  return { activeId: catalog.activeId, items: items.map(({ id, name }) => ({ id, name })) };
 }
 
 export async function pickOpenPaths(
@@ -367,7 +442,8 @@ export function getDefaultBackupDir(): string {
 export function getSessionDirPath(): string {
   const settings = loadAppSettings();
   const baseDir = settings.sessionDir || getDefaultBackupDir();
-  return join(baseDir, 'session');
+  const { activeId } = workspaceCatalog(settings);
+  return activeId === 'default' ? join(baseDir, 'session') : join(baseDir, 'workspaces', activeId, 'session');
 }
 
 export function getSessionMetadataPath(): string {
@@ -378,132 +454,96 @@ export function getUnsavedFilesDirPath(): string {
   return join(getSessionDirPath(), 'unsaved');
 }
 
-export function getUnsavedFilePath(tabId: string): string {
-  return join(getUnsavedFilesDirPath(), `${tabId}.txt`);
-}
+type StoredTab = Omit<SessionTab, 'content'> & { draft?: string };
 
-/**
- * Ensure session folder structure exists: session/ and session/unsaved/
- */
-export function ensureSessionFolders(): void {
-  const sessionDir = getSessionDirPath();
-  const unsavedDir = getUnsavedFilesDirPath();
-  if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true });
-  if (!fs.existsSync(unsavedDir)) fs.mkdirSync(unsavedDir, { recursive: true });
-}
-
-/**
- * Migrate old session.json (single file) to new folder structure.
- * Called on startup if old session.json exists but new structure doesn't.
- */
-export function migrateOldSessionFormat(): void {
-  const settings = loadAppSettings();
-  const baseDir = settings.sessionDir || app.getPath('userData');
-  const oldSessionFile = join(baseDir, 'session.json');
-  const newSessionDir = getSessionDirPath();
-
-  // Only migrate if old file exists and new structure doesn't
-  if (!fs.existsSync(oldSessionFile) || fs.existsSync(newSessionDir)) {
-    return;
+function parseTab(value: unknown): StoredTab {
+  if (!value || typeof value !== 'object') throw new Error('Invalid tab metadata');
+  const tab = value as Record<string, unknown>;
+  const { id, title, filePath, draft } = tab;
+  if (typeof id !== 'string' || !/^[\w.-]+$/.test(id) || typeof title !== 'string' ||
+      (filePath != null && typeof filePath !== 'string') ||
+      (tab.isDirty !== undefined && typeof tab.isDirty !== 'boolean') ||
+      (draft !== undefined && (typeof draft !== 'string' || !/^[\da-f-]{36}\.txt$/.test(draft)))) {
+    throw new Error('Invalid tab metadata');
   }
+  const viewState = sanitizeTabViewState(tab.viewState);
+  return {
+    id, title, filePath: filePath || null, isDirty: tab.isDirty === true,
+    ...(draft ? { draft } : {}),
+    ...(typeof tab.language === 'string' ? { language: tab.language } : {}),
+    ...(tab.eol === 'LF' || tab.eol === 'CRLF' ? { eol: tab.eol } : {}),
+    ...(isEncodingKind(tab.encoding) ? { encoding: tab.encoding } : {}),
+    ...(tab.themeOverride === 'light' || tab.themeOverride === 'dark' ? { themeOverride: tab.themeOverride } : {}),
+    ...(tab.readOnly === true ? { readOnly: true } : {}),
+    ...(viewState ? { viewState } : {}),
+  };
+}
 
+function readOptional(path: string): string | undefined {
   try {
-    const oldData = JSON.parse(fs.readFileSync(oldSessionFile, 'utf-8')) as any;
-    ensureSessionFolders();
-
-    // Save unsaved file contents to individual files
-    if (oldData.tabs && Array.isArray(oldData.tabs)) {
-      for (const tab of oldData.tabs) {
-        if (tab.content && (tab.isDirty || !tab.filePath)) {
-          const unsavedPath = getUnsavedFilePath(tab.id);
-          fs.writeFileSync(unsavedPath, tab.content, 'utf-8');
-        }
-      }
-    }
-
-    // Save metadata (without content)
-    const metadata = {
-      activeTabId: oldData.activeTabId || null,
-      tabs: (oldData.tabs || []).map((tab: any) => {
-        const viewState = sanitizeTabViewState(tab.viewState);
-        return {
-          id: tab.id,
-          title: tab.title,
-          filePath: tab.filePath,
-          isDirty: tab.isDirty ?? false,
-          language: tab.language,
-          eol: tab.eol,
-          encoding: tab.encoding as EncodingKind | undefined,
-          themeOverride: tab.themeOverride,
-          ...(tab.readOnly === true ? { readOnly: true } : {}),
-          ...(viewState ? { viewState } : {}),
-        };
-      }),
-    };
-    fs.writeFileSync(getSessionMetadataPath(), JSON.stringify(metadata), 'utf-8');
-
-    // Rename old file as backup
-    const backupPath = oldSessionFile + '.backup';
-    fs.renameSync(oldSessionFile, backupPath);
-    console.log(`Migrated session from old format. Backup saved to: ${backupPath}`);
-  } catch (err) {
-    console.error('Failed to migrate old session format:', err);
+    return fs.readFileSync(path, 'utf-8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
   }
 }
 
-/**
- * Save the editor session (open tabs) to disk using folder-based structure.
- * Metadata stored in session/session.json, unsaved content in session/unsaved/{tabId}.txt
- */
-export function saveSession(sessionData: any): boolean {
+function parseMetadata(raw: string): { activeTabId: string | null; tabs: unknown[] } {
+  const data = JSON.parse(raw);
+  if (!Array.isArray(data?.tabs)) throw new Error('Invalid session metadata');
+  return { activeTabId: typeof data.activeTabId === 'string' ? data.activeTabId : null, tabs: data.tabs };
+}
+
+function publish(path: string, content: string): void {
+  const temp = `${path}.tmp`;
+  fs.writeFileSync(temp, content, 'utf-8');
+  fs.renameSync(temp, path);
+}
+
+export function saveSession(data: unknown): boolean {
   try {
-    ensureSessionFolders();
-
-    // Get list of current tab IDs to clean up deleted ones
-    const currentTabIds = new Set<string>();
-    if (sessionData.tabs && Array.isArray(sessionData.tabs)) {
-      for (const tab of sessionData.tabs) {
-        currentTabIds.add(tab.id);
-        // Save unsaved file content
-        if (tab.content && (tab.isDirty || !tab.filePath)) {
-          const unsavedPath = getUnsavedFilePath(tab.id);
-          fs.writeFileSync(unsavedPath, tab.content, 'utf-8');
+    if (!data || typeof data !== 'object' || !('tabs' in data) || !Array.isArray(data.tabs)) {
+      throw new Error('Invalid session');
+    }
+    const path = getSessionMetadataPath();
+    const dir = join(dirname(path), 'unsaved');
+    const raw = readOptional(path);
+    const previous = raw === undefined ? [] : parseMetadata(raw).tabs.map(parseTab);
+    fs.mkdirSync(dir, { recursive: true });
+    const ids = new Set<string>();
+    const tabs = data.tabs.map((value: unknown) => {
+      const tab = parseTab(value);
+      if (ids.has(tab.id)) throw new Error('Duplicate tab ID');
+      ids.add(tab.id);
+      delete tab.draft;
+      if (tab.isDirty || !tab.filePath) {
+        const { content } = value as Record<string, unknown>;
+        if (typeof content !== 'string') throw new Error('Missing draft content');
+        const prior = previous.find(entry => entry.id === tab.id);
+        if (prior?.draft && readOptional(join(dir, prior.draft)) === content) {
+          tab.draft = prior.draft;
+        } else {
+          tab.draft = `${crypto.randomUUID()}.txt`;
+          publish(join(dir, tab.draft), content);
+        }
+      }
+      return tab;
+    });
+    const activeTabId = 'activeTabId' in data && typeof data.activeTabId === 'string' ? data.activeTabId : null;
+    const metadata = JSON.stringify({ activeTabId, tabs });
+    // The manifest rename commits the whole snapshot. Never sweep unrelated or interrupted drafts.
+    publish(path, metadata);
+    publish(`${path}.bak`, metadata);
+    const retained = new Set(tabs.map(tab => tab.draft));
+    for (const tab of previous) {
+      if (tab.draft && !retained.has(tab.draft)) {
+        try {
+          fs.unlinkSync(join(dir, tab.draft));
+        } catch (error) {
+          console.warn('Cannot remove superseded draft:', error);
         }
       }
     }
-
-    // Clean up unsaved files for deleted tabs
-    const unsavedDir = getUnsavedFilesDirPath();
-    if (fs.existsSync(unsavedDir)) {
-      const files = fs.readdirSync(unsavedDir);
-      for (const file of files) {
-        const tabId = file.replace(/\.txt$/, '');
-        if (!currentTabIds.has(tabId)) {
-          fs.unlinkSync(join(unsavedDir, file));
-        }
-      }
-    }
-
-    // Save metadata (without content)
-    const metadata = {
-      activeTabId: sessionData.activeTabId || null,
-      tabs: (sessionData.tabs || []).map((tab: any) => {
-        const viewState = sanitizeTabViewState(tab.viewState);
-        return {
-          id: tab.id,
-          title: tab.title,
-          filePath: tab.filePath,
-          isDirty: tab.isDirty ?? false,
-          language: tab.language,
-          eol: tab.eol,
-          encoding: tab.encoding as EncodingKind | undefined,
-          themeOverride: tab.themeOverride,
-          ...(tab.readOnly === true ? { readOnly: true } : {}),
-          ...(viewState ? { viewState } : {}),
-        };
-      }),
-    };
-    fs.writeFileSync(getSessionMetadataPath(), JSON.stringify(metadata), 'utf-8');
     return true;
   } catch (error) {
     console.error('Failed to save session:', error);
@@ -511,51 +551,89 @@ export function saveSession(sessionData: any): boolean {
   }
 }
 
-/**
- * Load the editor session from disk.
- * Reads metadata from session/session.json and content from session/unsaved/{tabId}.txt
- */
-export function loadSession(): any {
+export function loadSession(): SessionData | null {
+  const tabs: SessionTab[] = [];
+  const warnings: string[] = [];
+  const used = new Set<string>();
+  let activeTabId: string | null = null;
   try {
-    // Migrate old format if needed
-    migrateOldSessionFormat();
-
-    const metadataPath = getSessionMetadataPath();
-    if (!fs.existsSync(metadataPath)) return null;
-
-    const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf-8')) as any;
-
-    // Load unsaved file contents
-    const tabs = (metadata.tabs || []).map((tab: any) => {
-      let content = '';
-      if (tab.isDirty || !tab.filePath) {
-        const unsavedPath = getUnsavedFilePath(tab.id);
-        if (fs.existsSync(unsavedPath)) {
-          content = fs.readFileSync(unsavedPath, 'utf-8');
+    const path = getSessionMetadataPath();
+    const dir = join(dirname(path), 'unsaved');
+    let metadata;
+    let inline = false;
+    for (const candidate of [path, `${path}.bak`]) {
+      try {
+        const raw = readOptional(candidate);
+        if (raw === undefined) continue;
+        metadata = parseMetadata(raw);
+        if (candidate !== path) warnings.push('Restored backup metadata.');
+        break;
+      } catch (error) {
+        console.error('Cannot read session metadata:', error);
+        warnings.push(`Cannot read ${candidate}.`);
+      }
+    }
+    if (!metadata && !warnings.length && !fs.existsSync(dirname(path)) && workspaceCatalog(loadAppSettings()).activeId === 'default') {
+      const oldPath = join(loadAppSettings().sessionDir || app.getPath('userData'), 'session.json');
+      const raw = readOptional(oldPath);
+      if (raw !== undefined) {
+        metadata = parseMetadata(raw);
+        inline = true;
+      }
+    }
+    const ids = new Set<string>();
+    let salvage = !metadata;
+    for (const value of metadata?.tabs ?? []) {
+      try {
+        const { draft, ...tab } = parseTab(value);
+        if (ids.has(tab.id)) throw new Error('Duplicate tab ID');
+        let content = '';
+        if (tab.isDirty || !tab.filePath) {
+          const name = draft ?? `${tab.id}.txt`;
+          const text = inline ? (value as Record<string, unknown>).content : readOptional(join(dir, name));
+          if (typeof text === 'string') content = text;
+          else if (draft || tab.isDirty) {
+            warnings.push(`Missing draft for ${tab.title}.`);
+            salvage = true;
+            continue;
+          }
+          used.add(name);
+        }
+        ids.add(tab.id);
+        tabs.push({ ...tab, content });
+      } catch (error) {
+        console.error('Cannot restore session tab:', error);
+        warnings.push('Skipped an invalid or unreadable tab.');
+        salvage = true;
+      }
+    }
+    activeTabId = metadata?.activeTabId ?? null;
+    if (fs.existsSync(`${path}.tmp`)) {
+      warnings.push('The last session backup was interrupted.');
+      salvage = true;
+    }
+    if (salvage) {
+      const names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+      for (const name of names) {
+        if (!name.endsWith('.txt') || used.has(name)) continue;
+        try {
+          const content = fs.readFileSync(join(dir, name), 'utf-8');
+          tabs.push({ id: crypto.randomUUID(), title: `Recovered ${name}`, content, filePath: null, isDirty: true });
+        } catch (error) {
+          console.error('Cannot recover draft:', error);
+          warnings.push(`Cannot read ${name}.`);
         }
       }
-      const viewState = sanitizeTabViewState(tab.viewState);
-      return {
-        id: tab.id,
-        title: tab.title,
-        filePath: tab.filePath,
-        content,
-        isDirty: tab.isDirty ?? false,
-        language: tab.language,
-        eol: tab.eol,
-        encoding: tab.encoding,
-        themeOverride: tab.themeOverride,
-        ...(tab.readOnly === true ? { readOnly: true } : {}),
-        ...(viewState ? { viewState } : {}),
-      };
-    });
-
-    return {
-      activeTabId: metadata.activeTabId || null,
-      tabs,
-    };
+      if (!metadata && tabs.length) warnings.push('Recovered drafts without session metadata.');
+      if (!metadata && !warnings.length) return null;
+    }
   } catch (error) {
     console.error('Failed to load session:', error);
-    return null;
+    warnings.push('Session storage is unavailable or damaged.');
   }
+  return {
+    activeTabId: tabs.some(tab => tab.id === activeTabId) ? activeTabId : tabs[0]?.id ?? null,
+    tabs,
+    ...(warnings.length ? { recoveryWarning: [...new Set(warnings)].join(' ') } : {}),
+  };
 }
